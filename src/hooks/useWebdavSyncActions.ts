@@ -53,6 +53,7 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
     pullSource,
     connectionTestState,
     unsafeHttp,
+    compatibilityMode,
     step,
     busyOperation,
     credentialStatus,
@@ -345,6 +346,7 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
     const published = publication.value;
     const source = latestPull ?? published;
     if (!source) return;
+    if (published?.historyOnly) return;
     const matches =
       scan.canPull &&
       scan.snapshotId === source.snapshotId &&
@@ -546,6 +548,10 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
    */
   function showPublishOutcome(outcome: PublishOutcome): void {
     publication.value = outcome;
+    if (outcome.historyOnly) {
+      publishText.value = "历史快照已保存，可按快照 ID 拉取。";
+      return;
+    }
     if (outcome.unchanged) {
       publishText.value = "本机记录与最新快照一致，无需重复上传。";
       return;
@@ -579,7 +585,13 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
    * @since Beta v0.14.2
    */
   async function checkPublish(): Promise<void> {
-    if (!visible.value || state.busy.value || waitingForSavedPassword.value) return;
+    if (
+      !visible.value ||
+      state.busy.value ||
+      waitingForSavedPassword.value ||
+      compatibilityMode.value
+    )
+      return;
     const published = publication.value;
     if (!published || !confirmationPending.value) return;
     const { snapshotId, sha256 } = published;
@@ -735,7 +747,9 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
       if (operation === "publish") {
         const confirmed = await showDialog.checkF({
           title: "上传本机记录？",
-          text: "游戏 UID 和记录会保存到你指定的 WebDAV 目录。",
+          text: compatibilityMode.value
+            ? "游戏 UID 和记录会保存为新的历史快照，不会更新当前快照。"
+            : "游戏 UID 和记录会保存到你指定的 WebDAV 目录。",
           confirmLabel: "确定",
         });
         if (!confirmed || !isCurrent()) return;
@@ -755,20 +769,32 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
         );
         if (isCurrent()) {
           showPublishOutcome(outcome);
+          const previousIds = directoryScan.value?.historyIds ?? [];
+          const historyIds = outcome.unchanged
+            ? previousIds
+            : [outcome.snapshotId, ...previousIds.filter((id) => id !== outcome.snapshotId)];
+          const historyListed = directoryScan.value?.historyListed ?? false;
+          if (outcome.historyOnly) {
+            directoryScan.value = {
+              kind: "history",
+              snapshotId: null,
+              snapshotSha256: null,
+              historyVerified: false,
+              historyListed,
+              historyIds,
+              publishExpectation: { kind: "append" },
+              canPull: false,
+              message: "可从历史列表选择快照，也可以直接输入快照 ID。",
+            };
+            return;
+          }
           directoryScan.value = {
             kind: outcome.currentConfirmed ? "ready" : "history",
             snapshotId: outcome.currentConfirmed ? outcome.snapshotId : null,
             snapshotSha256: outcome.currentConfirmed ? outcome.sha256 : null,
             historyVerified: outcome.currentConfirmed,
-            historyListed: directoryScan.value?.historyListed ?? false,
-            historyIds: outcome.unchanged
-              ? (directoryScan.value?.historyIds ?? [])
-              : [
-                  outcome.snapshotId,
-                  ...(directoryScan.value?.historyIds ?? []).filter(
-                    (id) => id !== outcome.snapshotId,
-                  ),
-                ],
+            historyListed,
+            historyIds,
             publishExpectation: outcome.currentConfirmed
               ? { kind: "existing", snapshotId: outcome.snapshotId, sha256: outcome.sha256 }
               : null,

@@ -4,11 +4,11 @@
 use super::super::data::validate_snapshot_for_directory;
 use super::listing::recognized_history_ids;
 use super::snapshot::{parse_metadata, verified_snapshot, verify_history_manifest};
-use super::transport::{Webdav, create_webdav};
+use super::transport::{Webdav, create_webdav, unique_filename_id};
 use super::{
   CURRENT_FILE, CURRENT_INVALID_MESSAGE, CURRENT_READY, DIRECTORY_UNSUPPORTED, DirectoryScan,
-  DirectoryScanKind, INTEGRITY, INVALID_METADATA, MAX_METADATA_BYTES, OPERATION_TIMEOUT,
-  PublishExpectation, RESPONSE_TOO_LARGE, SyncResult, TIMEOUT, VERSION_UNSUPPORTED,
+  DirectoryScanKind, INTEGRITY, INVALID_METADATA, OPERATION_TIMEOUT, PublishExpectation,
+  RESPONSE_TOO_LARGE, SyncResult, TIMEOUT, VERSION_UNSUPPORTED,
 };
 use tokio::time::timeout;
 
@@ -58,7 +58,7 @@ pub(crate) async fn list_directories(
   Ok(listing.directories)
 }
 
-/// 读取 current、完整校验快照业务结构，并以只读列表推断目录状态。
+/// 标准模式校验 current，兼容模式只检查历史目录，不将排列顺序当作最新指针。
 /// @since Beta v0.14.2
 pub(crate) async fn scan_directory(
   address: &str,
@@ -66,13 +66,66 @@ pub(crate) async fn scan_directory(
   password: String,
   use_proxy: bool,
   unsafe_http: bool,
+  compatibility_mode: bool,
 ) -> Result<DirectoryScan, String> {
   let webdav =
     create_webdav(address, username, password, use_proxy, unsafe_http).map_err(str::to_owned)?;
-  timeout(OPERATION_TIMEOUT, scan_directory_inner(&webdav))
-    .await
-    .map_err(|_| TIMEOUT.to_owned())?
-    .map_err(str::to_owned)
+  timeout(OPERATION_TIMEOUT, async {
+    if compatibility_mode {
+      scan_history_directory(&webdav).await
+    } else {
+      scan_directory_inner(&webdav).await
+    }
+  })
+  .await
+  .map_err(|_| TIMEOUT.to_owned())?
+  .map_err(str::to_owned)
+}
+
+/// 只允许向独立空目录或仅含受控历史文件的目录追加。中断遗留的数据文件不复用。
+/// @since Beta v0.14.2
+pub(super) async fn scan_history_directory(webdav: &Webdav) -> SyncResult<DirectoryScan> {
+  let listing = match webdav.list_depth_one().await {
+    Ok(listing) => Some(listing),
+    Err(DirectoryListingError::Unsupported | DirectoryListingError::Invalid) => None,
+    Err(DirectoryListingError::Fixed(error)) => return Err(error),
+  };
+  let entries = listing.as_ref().map(|list| list.entries.as_slice());
+  let (kind, publish_expectation, message) = match entries {
+    None => {
+      (DirectoryScanKind::Unverified, None, "无法完整列出目录。可按快照 ID 拉取，暂不能上传。")
+    }
+    Some(items)
+      if items.iter().any(|item| {
+        item.collection || !item.selectable || unique_filename_id(&item.name).is_none()
+      }) =>
+    {
+      (
+        DirectoryScanKind::Foreign,
+        None,
+        "目录包含标准同步文件或其他内容。请为兼容模式选择独立空目录。",
+      )
+    }
+    Some([]) => {
+      (DirectoryScanKind::Empty, Some(PublishExpectation::Append {}), "可以上传第一份历史快照。")
+    }
+    Some(_) => (
+      DirectoryScanKind::History,
+      Some(PublishExpectation::Append {}),
+      "每次上传都会新增一份历史快照。",
+    ),
+  };
+  Ok(DirectoryScan {
+    kind,
+    snapshot_id: None,
+    snapshot_sha256: None,
+    history_verified: false,
+    history_ids: recognized_history_ids(entries.unwrap_or_default(), None),
+    history_listed: listing.is_some(),
+    publish_expectation,
+    can_pull: false,
+    message: message.to_owned(),
+  })
 }
 
 /// 把目录列表内部状态转换成直接列表命令的脱敏错误。
@@ -95,7 +148,7 @@ pub(super) fn directory_listing_error_static(error: DirectoryListingError) -> &'
 /// @since Beta v0.14.2
 async fn scan_directory_inner(webdav: &Webdav) -> SyncResult<DirectoryScan> {
   let mut current_invalid = false;
-  let current = match webdav.get(CURRENT_FILE, MAX_METADATA_BYTES).await {
+  let current = match webdav.get_for_publish(CURRENT_FILE).await {
     Ok(current) => current,
     Err(RESPONSE_TOO_LARGE) => {
       current_invalid = true;
@@ -175,7 +228,7 @@ async fn scan_directory_inner(webdav: &Webdav) -> SyncResult<DirectoryScan> {
     } else {
       let mut reasons = Vec::new();
       if !etag_available {
-        reasons.push("强 ETag 缺失或无效");
+        reasons.push("缺少有效的强 ETag，可在连接页开启兼容模式并换用独立空目录");
       }
       if !history_verified {
         reasons.push("独立历史清单缺失、损坏或不匹配");

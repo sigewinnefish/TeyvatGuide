@@ -6,8 +6,8 @@ use super::listing::DirectoryEntry;
 use super::snapshot::{digest, parse_snapshot_id, verify_history_manifest};
 use super::transport::{Resource, Webdav, probe_put_error, put_succeeded};
 use super::{
-  HISTORY_UNSAFE, MANIFEST_FORMAT_VERSION, MAX_METADATA_BYTES, MAX_SNAPSHOT_BYTES,
-  PublishExpectation, RESPONSE_TOO_LARGE, SnapshotMetadata, SyncResult, UNSUPPORTED,
+  HISTORY_UNSAFE, MANIFEST_FORMAT_VERSION, MAX_SNAPSHOT_BYTES, PublishExpectation,
+  RESPONSE_TOO_LARGE, SnapshotMetadata, SyncResult, UNSUPPORTED,
 };
 use reqwest::{
   StatusCode,
@@ -70,7 +70,7 @@ pub(super) async fn initial_expectation(
     return Ok(None);
   }
   for probe in probes {
-    match webdav.get(probe, MAX_METADATA_BYTES).await {
+    match webdav.get_for_publish(probe).await {
       Ok(Some(resource)) if valid_probe(&resource) => {}
       Err(error) if error != RESPONSE_TOO_LARGE => return Err(error),
       _ => return Ok(None),
@@ -114,14 +114,14 @@ pub(super) async fn initial_expectation(
 pub(super) async fn probe_conditions(webdav: &Webdav) -> SyncResult<()> {
   let filename = PROBE_FILE;
   let any = HeaderValue::from_static("*");
-  let first = match webdav.get(filename, MAX_METADATA_BYTES).await? {
+  let first = match webdav.get_for_publish(filename).await? {
     Some(resource) => resource,
     None => {
       let status = webdav.put(filename, FIRST.to_vec(), (IF_NONE_MATCH, any.clone())).await?;
       if !put_succeeded(status) {
         return Err(probe_put_error(status));
       }
-      let created = webdav.get(filename, MAX_METADATA_BYTES).await?.ok_or(UNSUPPORTED)?;
+      let created = webdav.get_for_publish(filename).await?.ok_or(UNSUPPORTED)?;
       if created.bytes != FIRST {
         return Err(UNSUPPORTED);
       }
@@ -139,7 +139,7 @@ pub(super) async fn probe_conditions(webdav: &Webdav) -> SyncResult<()> {
   if status != StatusCode::PRECONDITION_FAILED {
     return Err(probe_put_error(status));
   }
-  let after_none = webdav.get(filename, MAX_METADATA_BYTES).await?.ok_or(UNSUPPORTED)?;
+  let after_none = webdav.get_for_publish(filename).await?.ok_or(UNSUPPORTED)?;
   if after_none.bytes != original || after_none.etag.as_ref() != Some(&first_etag) {
     return Err(UNSUPPORTED);
   }
@@ -153,7 +153,7 @@ pub(super) async fn probe_conditions(webdav: &Webdav) -> SyncResult<()> {
   if status != StatusCode::PRECONDITION_FAILED {
     return Err(probe_put_error(status));
   }
-  let after_stale = webdav.get(filename, MAX_METADATA_BYTES).await?.ok_or(UNSUPPORTED)?;
+  let after_stale = webdav.get_for_publish(filename).await?.ok_or(UNSUPPORTED)?;
   if after_stale.bytes != original || after_stale.etag.as_ref() != Some(&first_etag) {
     return Err(UNSUPPORTED);
   }
@@ -162,7 +162,7 @@ pub(super) async fn probe_conditions(webdav: &Webdav) -> SyncResult<()> {
   if !put_succeeded(status) {
     return Err(probe_put_error(status));
   }
-  let changed = webdav.get(filename, MAX_METADATA_BYTES).await?.ok_or(UNSUPPORTED)?;
+  let changed = webdav.get_for_publish(filename).await?.ok_or(UNSUPPORTED)?;
   if changed.bytes != replacement || changed.etag.is_none() || changed.etag == Some(first_etag) {
     return Err(UNSUPPORTED);
   }

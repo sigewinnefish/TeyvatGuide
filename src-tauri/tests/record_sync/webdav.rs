@@ -24,9 +24,17 @@ pub(crate) async fn download_snapshot(
   unsafe_http: bool,
   snapshot_id: Option<String>,
 ) -> Result<String, String> {
-  download_snapshot_with_source(address, username, password, use_proxy, unsafe_http, snapshot_id)
-    .await
-    .map(|downloaded| downloaded.snapshot)
+  download_snapshot_with_source(
+    address,
+    username,
+    password,
+    use_proxy,
+    unsafe_http,
+    snapshot_id,
+    false,
+  )
+  .await
+  .map(|downloaded| downloaded.snapshot)
 }
 
 /// 明确采用的来源必须同时绑定实际 ID 与原内容摘要。
@@ -56,6 +64,7 @@ fn downloaded_source_stays_bound_when_current_or_history_changes() {
     false,
     true,
     None,
+    false,
   ))
   .unwrap();
   assert_eq!(first.snapshot, original);
@@ -69,6 +78,7 @@ fn downloaded_source_stays_bound_when_current_or_history_changes() {
     false,
     true,
     Some(id.clone()),
+    false,
   ))
   .unwrap();
   assert_eq!(historical.snapshot, original);
@@ -95,6 +105,7 @@ fn downloaded_source_stays_bound_when_current_or_history_changes() {
     false,
     true,
     Some(id),
+    false,
   ))
   .unwrap();
   assert_eq!(rewritten.snapshot, changed);
@@ -156,7 +167,13 @@ struct ServerState {
   requests: Vec<(String, String)>,
   saw_authenticated_directory_probe: bool,
   ignore_conditions: bool,
+  conditional_puts: usize,
+  omit_etag: bool,
   weak_etag: bool,
+  weak_after_put: bool,
+  change_weak_body: bool,
+  damage_snapshot_write: bool,
+  existing_manifest: bool,
   race_pointer: bool,
   fail_snapshot_put: bool,
   damage_manifest_write: bool,
@@ -274,6 +291,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ServerState>>) {
   let (status, output, etag) = {
     let mut state = state.lock().unwrap();
     state.request_count += 1;
+    let just_written = state.requests.last().is_some_and(|(m, p)| m == "PUT" && p == &path);
     state.requests.push((method.clone(), path));
     let has_test_auth =
       headers.get("authorization").is_some_and(|value| value == "Basic dXNlcjpzZWNyZXQ=");
@@ -296,17 +314,27 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ServerState>>) {
         && resource == &name
       {
         (*status, b"private-response-user-secret".to_vec(), None)
+      } else if state.existing_manifest && name.ends_with(".manifest.json") {
+        (200, b"occupied".to_vec(), None)
       } else {
         match state.objects.get(&name) {
           Some(object) => {
             let tag = object_etag(object);
-            let tag = if state.weak_etag { format!("W/{tag}") } else { tag };
-            (200, object.bytes.clone(), Some(tag))
+            let weak = state.weak_etag || (state.weak_after_put && just_written);
+            let tag = if weak { format!("W/{tag}") } else { tag };
+            let mut output = object.bytes.clone();
+            if weak && state.change_weak_body {
+              output.push(b' ');
+            }
+            (200, output, (!state.omit_etag).then_some(tag))
           }
           None => (404, Vec::new(), None),
         }
       }
     } else if method == "PUT" {
+      if headers.contains_key("if-match") || headers.contains_key("if-none-match") {
+        state.conditional_puts += 1;
+      }
       let disconnect = if name == CURRENT_FILE { state.disconnect_pointer.take() } else { None };
       if matches!(disconnect, Some(Disconnect::BeforeWrite)) {
         return;
@@ -358,6 +386,7 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ServerState>>) {
           let revision = state.next_revision;
           if matches!(disconnect, Some(Disconnect::AfterTruncate))
             || (state.damage_manifest_write && name.ends_with(".manifest.json"))
+            || (state.damage_snapshot_write && is_snapshot)
           {
             body.truncate(body.len() / 2);
           }
@@ -1196,7 +1225,7 @@ fn history_http_errors_do_not_fall_back_or_write() {
 /// 从回环服务获取正式向导使用的发布前提。
 /// @since Beta v0.14.2
 fn scan(server: &FakeServer) -> DirectoryScan {
-  run(scan_directory(&server.url(), "user".into(), "secret".into(), false, true)).unwrap()
+  run(scan_directory(&server.url(), "user".into(), "secret".into(), false, true, false)).unwrap()
 }
 
 /// 用包含有效四表结构的快照调用生产发布入口，覆盖扫描绑定和去重。
@@ -1337,6 +1366,7 @@ fn history_overview_never_downloads_payload_and_counts_verify_it() {
       true,
       vec![id.clone()],
       counts,
+      false,
     ))
     .unwrap()
     .remove(0)
@@ -1938,4 +1968,198 @@ fn snapshot_size_limit_is_enforced_before_writes() {
   let state = server.state.lock().unwrap();
   assert_eq!(state.request_count, 2);
   assert!(state.objects.is_empty());
+}
+
+/// 在兼容模式中直接调用正式目录入口。
+/// @since Beta v0.14.2
+fn scan_compat(server: &FakeServer) -> DirectoryScan {
+  run(scan_directory(&server.url(), "user".into(), "secret".into(), false, true, true)).unwrap()
+}
+
+/// 两次追加使用不同 ID，旧文件不变，完全不依赖条件头、ETag、探针或 current。
+/// @since Beta v0.14.2
+#[test]
+fn compatibility_appends_verified_history_without_conditions_or_current() {
+  for (omit, weak, ignore) in
+    [(true, false, false), (false, true, false), (false, false, true), (true, false, true)]
+  {
+    let server = FakeServer::new();
+    {
+      let mut state = server.state.lock().unwrap();
+      state.omit_etag = omit;
+      state.weak_etag = weak;
+      state.ignore_conditions = ignore;
+    }
+    refresh_listing(&server);
+    let empty = scan_compat(&server);
+    assert!(!empty.can_pull && empty.history_ids.is_empty());
+    let first = publish_record(&server, empty.publish_expectation.unwrap(), "1").unwrap();
+    assert!(first.historical_verified && !first.current_confirmed && first.current_issue.is_none());
+    assert_eq!(serde_json::to_value(&first).unwrap()["historyOnly"], true);
+    let previous = server.state.lock().unwrap().objects.clone();
+    assert_eq!(previous.len(), 2);
+    refresh_listing(&server);
+    let history = scan_compat(&server);
+    assert!(!history.can_pull && history.snapshot_id.is_none());
+    assert_eq!(history.history_ids, [first.snapshot_id.clone()]);
+    assert!(scan(&server).publish_expectation.is_none());
+    let second = publish_record(&server, history.publish_expectation.unwrap(), "1").unwrap();
+    assert_ne!(second.snapshot_id, first.snapshot_id);
+    assert!(
+      server
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .all(|(m, p)| m != "PUT" || !p.contains("current"))
+    );
+    refresh_listing(&server);
+    let scan = scan_compat(&server);
+    assert_eq!(scan.history_ids.len(), 2);
+    assert_eq!(scan.publish_expectation, Some(PublishExpectation::Append {}));
+    let first_download = run(download_snapshot_with_source(
+      &server.url(),
+      "user".into(),
+      "secret".into(),
+      false,
+      true,
+      Some(first.snapshot_id.clone()),
+      true,
+    ))
+    .unwrap();
+    assert!(first_download.source.matches(&first.snapshot_id, &first.sha256));
+    let rows = run(snapshot_summaries(
+      &server.url(),
+      "user".into(),
+      "secret".into(),
+      false,
+      true,
+      vec![second.snapshot_id],
+      true,
+      true,
+    ))
+    .unwrap();
+    assert_eq!(rows[0].counts.as_ref().unwrap().gacha_records, 1);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.conditional_puts, 0);
+    assert_eq!((state.objects.len(), state.next_revision), (4, 4));
+    assert!(state.objects.keys().all(|name| transport::unique_filename_id(name).is_some()));
+    for (name, old) in previous {
+      assert_eq!(state.objects[&name].bytes, old.bytes);
+      assert_eq!(state.objects[&name].revision, old.revision);
+    }
+  }
+}
+
+/// 兼容模式的历史清单不可回退到 current，且未提供 ID 时不自动选择记录。
+/// @since Beta v0.14.2
+#[test]
+fn compatibility_requires_a_standalone_manifest() {
+  let server = FakeServer::new();
+  let id = upload(&server, "standard").unwrap();
+  let manifest = format!("teyvatguide-sync-{id}.manifest.json");
+  {
+    let mut state = server.state.lock().unwrap();
+    state.objects.remove(&manifest);
+    state.requests.clear();
+  }
+  for (selection, error) in [(Some(id.clone()), HISTORY_NOT_FOUND), (None, INVALID_SNAPSHOT_ID)] {
+    let result = run(download_snapshot_with_source(
+      &server.url(),
+      "user".into(),
+      "secret".into(),
+      false,
+      true,
+      selection,
+      true,
+    ));
+    assert_eq!(result.err().as_deref(), Some(error));
+  }
+  assert_eq!(
+    server.state.lock().unwrap().requests,
+    [("GET".to_owned(), format!("/dav/{manifest}"))]
+  );
+}
+
+/// 兼容目录必须在操作时重新检查，不能把混合目录、探针或不完整列表视作空目录。
+/// @since Beta v0.14.2
+#[test]
+fn compatibility_blocks_ambiguous_directories_before_put() {
+  for extra in [Some(CURRENT_FILE), Some(initial::PROBE_FILE), Some("other.json"), None] {
+    let server = FakeServer::new();
+    refresh_listing(&server);
+    let old = scan_compat(&server).publish_expectation.unwrap();
+    if let Some(name) = extra {
+      server
+        .state
+        .lock()
+        .unwrap()
+        .objects
+        .insert(name.into(), Object { bytes: vec![], revision: 1 });
+      refresh_listing(&server);
+    } else {
+      server.state.lock().unwrap().directory_body = Some(b"invalid xml".to_vec());
+    }
+    assert!(scan_compat(&server).publish_expectation.is_none());
+    assert_eq!(publish_record(&server, old, "1").unwrap_err(), DIRECTORY_CHANGED);
+    assert!(server.state.lock().unwrap().requests.iter().all(|(m, _)| m != "PUT"));
+  }
+}
+
+/// 不覆盖同名清单。损坏的数据不能发布清单，损坏的清单不能报告成功。
+/// @since Beta v0.14.2
+#[test]
+fn compatibility_rejects_collisions_and_corrupt_readback() {
+  for (snapshot, manifest, collision, puts) in
+    [(false, false, true, 0), (true, false, false, 1), (false, true, false, 2)]
+  {
+    let server = FakeServer::new();
+    refresh_listing(&server);
+    {
+      let mut state = server.state.lock().unwrap();
+      state.damage_snapshot_write = snapshot;
+      state.damage_manifest_write = manifest;
+      state.existing_manifest = collision;
+    }
+    let result = publish_record(&server, PublishExpectation::Append {}, "1");
+    assert_eq!(result.unwrap_err(), if collision { OBJECT_EXISTS } else { INTEGRITY });
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.next_revision, puts);
+    assert!(!state.objects.contains_key(CURRENT_FILE));
+  }
+}
+
+/// 标准模式只重读短暂弱标签，保留各次条件写入且不重发 current。
+/// @since Beta v0.14.2
+#[test]
+fn standard_waits_for_strong_etag_without_replaying_puts() {
+  let server = FakeServer::new();
+  server.state.lock().unwrap().weak_after_put = true;
+  let first = upload(&server, "first").unwrap();
+  let second = upload(&server, "second").unwrap();
+  assert_ne!(first, second);
+  assert_eq!(download(&server).unwrap(), "second");
+  let state = server.state.lock().unwrap();
+  assert_eq!(state.conditional_puts, 13);
+  assert_eq!(
+    state.requests.iter().filter(|(m, p)| m == "PUT" && p.ends_with(CURRENT_FILE)).count(),
+    2
+  );
+}
+
+/// 标准模式等待强 ETag 期间若内容变化，不能沿用新读到的标签写入。
+/// @since Beta v0.14.2
+#[test]
+fn weak_etag_retry_rejects_changed_probe() {
+  let server = FakeServer::new();
+  {
+    let mut state = server.state.lock().unwrap();
+    state.weak_after_put = true;
+    state.change_weak_body = true;
+  }
+  assert_eq!(upload(&server, "stop").unwrap_err(), UNSUPPORTED);
+  let state = server.state.lock().unwrap();
+  assert_eq!(state.conditional_puts, 1);
+  assert_eq!(state.objects.len(), 1);
 }

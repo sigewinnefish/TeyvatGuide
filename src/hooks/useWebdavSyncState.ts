@@ -111,6 +111,7 @@ export function createWebdavSyncState(visible: Ref<boolean>) {
   const pullSource = ref<"latest" | "history">("latest");
   const connectionTestState = ref<"idle" | "success" | "error">("idle");
   const unsafeHttp = ref<boolean>(false);
+  const compatibilityMode = ref<boolean>(false);
   const step = computed<SyncStep>(() => {
     if (viewState.value === "connection") return 1;
     if (viewState.value === "directory") return 2;
@@ -123,7 +124,7 @@ export function createWebdavSyncState(visible: Ref<boolean>) {
   const publication = shallowRef<TGApp.App.RecordSync.PublishOutcome | null>(null);
   const publishedId = computed<string>(() => publication.value?.snapshotId ?? "");
   const confirmationPending = computed<boolean>(
-    () => publication.value?.currentConfirmed === false,
+    () => publication.value?.currentConfirmed === false && publication.value?.historyOnly !== true,
   );
   const pullError = ref<string>("");
   const pullStats = shallowRef<TGApp.App.RecordSync.ImportStats | null>(null);
@@ -142,6 +143,9 @@ export function createWebdavSyncState(visible: Ref<boolean>) {
   }
 
   const scanTitle = computed<string>(() => {
+    if (compatibilityMode.value && directoryScan.value?.publishExpectation?.kind === "append") {
+      return "兼容模式";
+    }
     switch (directoryScan.value?.kind) {
       case "empty":
         return "开始首次同步";
@@ -232,6 +236,7 @@ export function createWebdavSyncState(visible: Ref<boolean>) {
       password: connectionPassword,
       useProxy: appStore.useProxy,
       unsafeHttp: unsafeHttp.value,
+      compatibilityMode: compatibilityMode.value,
     };
   }
 
@@ -422,13 +427,15 @@ export function createWebdavSyncState(visible: Ref<boolean>) {
       step.value === 3 &&
       canUseConnection.value &&
       scanMatches.value &&
-      !!directoryScan.value?.publishExpectation,
+      !!directoryScan.value?.publishExpectation &&
+      (directoryScan.value.publishExpectation.kind === "append") === compatibilityMode.value,
   );
   const canPullLatestRecords = computed<boolean>(
     () =>
       step.value === 3 &&
       canUseConnection.value &&
       scanMatches.value &&
+      !compatibilityMode.value &&
       directoryScan.value?.canPull === true,
   );
   const canPullHistoryRecords = computed<boolean>(
@@ -464,6 +471,8 @@ export function createWebdavSyncState(visible: Ref<boolean>) {
     if (passwordBytes.value === 0 && !canUseSavedPassword.value) {
       return "目录与本机密码不匹配，请调整目录或返回上一步输入密码。";
     }
+    if (step.value === 2 && compatibilityMode.value)
+      return "请选择独立空目录，或之前用于兼容模式的目录。";
     if (step.value === 2)
       return busyOperation.value === "scan"
         ? "正在只读检查目录与快照…"
@@ -549,6 +558,7 @@ export function createWebdavSyncState(visible: Ref<boolean>) {
     connectionTestState,
     connectionTestIcon,
     unsafeHttp,
+    compatibilityMode,
     step,
     busyOperation,
     busy,

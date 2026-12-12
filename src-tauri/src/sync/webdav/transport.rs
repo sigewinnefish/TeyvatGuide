@@ -5,8 +5,8 @@ use super::directory::DirectoryListingError;
 use super::listing::{DirectoryListing, parse_directory_listing, validate_raw_href_segments};
 use super::{
   AUTH, CLIENT_ERROR, DIRECTORY_NOT_FOUND, HTTP_ERROR, INSECURE_HTTP, INVALID_CREDENTIALS,
-  INVALID_URL, MAX_DIRECTORY_RESPONSE_BYTES, NETWORK, OBJECT_EXISTS, REDIRECT, REQUEST_TIMEOUT,
-  RESPONSE_TOO_LARGE, SyncResult, TIMEOUT, UNSUPPORTED,
+  INVALID_METADATA, INVALID_URL, MAX_DIRECTORY_RESPONSE_BYTES, MAX_METADATA_BYTES, NETWORK,
+  OBJECT_EXISTS, REDIRECT, REQUEST_TIMEOUT, RESPONSE_TOO_LARGE, SyncResult, TIMEOUT, UNSUPPORTED,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use reqwest::{
@@ -18,6 +18,7 @@ use reqwest::{
   redirect::Policy,
 };
 use std::time::Duration;
+use tokio::time::{sleep, timeout};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -27,6 +28,7 @@ use zeroize::Zeroizing;
 pub(super) struct Resource {
   pub(super) bytes: Vec<u8>,
   pub(super) etag: Option<HeaderValue>,
+  weak_etag: bool,
   pub(super) last_modified: Option<String>,
 }
 
@@ -231,9 +233,37 @@ impl Webdav {
       return Err(status_error(response.status()));
     }
     let etag = strong_etag(response.headers());
+    let weak_etag = etag.is_none() && weak_etag(response.headers()).is_some();
     let last_modified = normalized_last_modified(response.headers());
     let bytes = read_limited(response, limit).await?;
-    Ok(Some(Resource { bytes, etag, last_modified }))
+    Ok(Some(Resource { bytes, etag, weak_etag, last_modified }))
+  }
+
+  /// Apache 刚写完文件时可能短暂返回弱 ETag。仅重读相同内容，绝不重发 PUT。
+  /// @since Beta v0.14.2
+  pub(super) async fn get_for_publish(&self, filename: &str) -> SyncResult<Option<Resource>> {
+    let Some(first) = self.get(filename, MAX_METADATA_BYTES).await? else {
+      return Ok(None);
+    };
+    if !first.weak_etag {
+      return Ok(Some(first));
+    }
+    // 只限制额外请求耗时，不缩短正常 GET 的请求上限或延长外层操作期限。
+    timeout(Duration::from_secs(5), async {
+      for delay in [300, 500, 800] {
+        sleep(Duration::from_millis(delay)).await;
+        let next = self.get(filename, MAX_METADATA_BYTES).await?.ok_or(UNSUPPORTED)?;
+        if next.bytes != first.bytes {
+          return Err(UNSUPPORTED);
+        }
+        if !next.weak_etag {
+          return Ok(Some(next));
+        }
+      }
+      Ok(Some(first))
+    })
+    .await
+    .map_err(|_| TIMEOUT)?
   }
 
   /// 仅请求创建 UUID 对象；冲突时不重试，也不降级为无条件写入。
@@ -248,6 +278,21 @@ impl Webdav {
     } else {
       Err(status_error(status))
     }
+  }
+
+  /// 无条件写入新生成的 UUID 快照或独立清单，拒绝 current、探针及其他文件名。
+  ///
+  /// @since Beta v0.14.2
+  pub(super) async fn put_unique(&self, filename: &str, body: Vec<u8>) -> SyncResult<()> {
+    unique_filename_id(filename).ok_or(INVALID_METADATA)?;
+    let response = self
+      .request(Method::PUT, filename)?
+      .header(CONTENT_TYPE, "application/json")
+      .body(body)
+      .send()
+      .await
+      .map_err(network_error)?;
+    if put_succeeded(response.status()) { Ok(()) } else { Err(status_error(response.status())) }
   }
 
   /// 使用指定条件发送 PUT；只读取状态，丢弃服务端响应体。
@@ -326,23 +371,46 @@ async fn read_limited(mut response: Response, limit: usize) -> SyncResult<Vec<u8
 ///
 /// @since Beta v0.14.2
 pub(super) fn strong_etag(headers: &HeaderMap) -> Option<HeaderValue> {
-  let all_values = headers.get_all(ETAG);
-  let mut values = all_values.iter();
+  parse_etag(headers, false)
+}
+
+/// 仅识别单个、语法合法的弱 ETag；其值绝不作为条件写入的强 ETag 使用。
+///
+/// @since Beta v0.14.2
+fn weak_etag(headers: &HeaderMap) -> Option<HeaderValue> {
+  parse_etag(headers, true)
+}
+
+/// 解析单个强或弱 ETag，复用相同的实体标签字符校验。
+///
+/// @since Beta v0.14.2
+fn parse_etag(headers: &HeaderMap, weak: bool) -> Option<HeaderValue> {
+  let mut values = headers.get_all(ETAG).iter();
   let value = values.next()?;
   if values.next().is_some() {
     return None;
   }
   let bytes = value.as_bytes();
-  if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+  let prefix = if weak { b"W/\"".as_slice() } else { b"\"".as_slice() };
+  if bytes.len() <= prefix.len() || !bytes.starts_with(prefix) || bytes[bytes.len() - 1] != b'"' {
     return None;
   }
-  if !bytes[1..bytes.len() - 1]
+  if !bytes[prefix.len()..bytes.len() - 1]
     .iter()
     .all(|byte| *byte == 0x21 || (0x23..=0x7e).contains(byte) || *byte >= 0x80)
   {
     return None;
   }
   Some(value.clone())
+}
+
+/// 只接受精确的 UUIDv4 数据文件或独立清单文件名。
+///
+/// @since Beta v0.14.2
+pub(super) fn unique_filename_id(filename: &str) -> Option<uuid::Uuid> {
+  let suffix = filename.strip_prefix("teyvatguide-sync-")?;
+  let id = suffix.strip_suffix(".manifest.json").or_else(|| suffix.strip_suffix(".json"))?;
+  super::snapshot::parse_snapshot_id(id)
 }
 
 /// 判断 PUT 成功状态，拒绝其他状态和所有重定向。
@@ -361,3 +429,7 @@ pub(super) fn probe_put_error(status: StatusCode) -> &'static str {
     status_error(status)
   }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/record_sync/weak_etag.rs"]
+mod weak_etag_tests;

@@ -1,4 +1,4 @@
-//! WebDAV 快照传输：先写入并读回不可变的快照和独立清单，再条件发布 current。
+//! WebDAV 快照传输：写入并校验快照和独立清单，只有标准模式条件发布 current。
 //!
 //! 条件写入不保证任意 WebDAV 实现原子替换 current；已知历史 ID 可绕开损坏的 current。
 //!
@@ -64,7 +64,7 @@ const VERSION_UNSUPPORTED: &str =
   "WEBDAV_VERSION_UNSUPPORTED：远程快照清单版本不受支持，请升级应用，或尝试用之前的快照 ID 恢复";
 const INTEGRITY: &str =
   "WEBDAV_INTEGRITY：远程快照缺失或完整性校验失败；当前快照不可用时，可尝试用之前的快照 ID 恢复";
-const UNSUPPORTED: &str = "WEBDAV_UNSUPPORTED：服务器未正确支持强 ETag 和条件写入";
+const UNSUPPORTED: &str = "WEBDAV_UNSUPPORTED：服务器未通过强 ETag 和条件写入检查。可在连接页开启兼容模式，选择独立空目录。";
 const OBJECT_EXISTS: &str = "WEBDAV_CONFLICT：本次历史快照对象已存在，未尝试更新当前快照";
 const DIRECTORY_UNSUPPORTED: &str =
   "WEBDAV_DIRECTORY_UNSUPPORTED：服务器未提供完整的只读 WebDAV 目录列表";
@@ -104,8 +104,17 @@ pub(crate) struct DirectoryScan {
 )]
 pub(crate) enum PublishExpectation {
   Empty,
-  Resume { snapshot_id: String, sha256: String, has_manifest: bool },
-  Existing { snapshot_id: String, sha256: String },
+  /// 明确选择兼容模式，仅追加使用新 ID 的历史快照。
+  Append {},
+  Resume {
+    snapshot_id: String,
+    sha256: String,
+    has_manifest: bool,
+  },
+  Existing {
+    snapshot_id: String,
+    sha256: String,
+  },
 }
 
 /// 目录扫描的固定状态，不让前端根据自由文本推断权限。
@@ -132,6 +141,9 @@ pub(crate) struct PublishOutcome {
   historical_verified: bool,
   pub(crate) current_confirmed: bool,
   current_issue: Option<CurrentIssue>,
+  /// 兼容发布完成后不创建 current，也无需再核对最新指针。
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub(crate) history_only: Option<bool>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub(crate) unchanged: Option<bool>,
 }

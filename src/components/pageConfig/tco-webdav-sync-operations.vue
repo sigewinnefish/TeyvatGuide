@@ -47,9 +47,13 @@
           <h3>拉取远程记录</h3>
         </div>
         <p v-if="directoryScan?.canPull">补入本机缺失的记录，冲突保留本机版本。</p>
+        <p v-else-if="compatibilityMode" class="sync-unavailable">
+          选择历史快照或输入快照 ID，补入本机缺失的记录。
+        </p>
         <p v-else class="sync-unavailable">没有可拉取的当前快照</p>
         <div class="sync-transfer-actions">
           <v-btn
+            v-if="!compatibilityMode"
             :disabled="!canPullLatestRecords"
             :loading="busyOperation === 'pull' && pullSource === 'latest'"
             type="button"
@@ -64,7 +68,7 @@
             variant="tonal"
             @click="openHistoryView"
           >
-            自定义拉取
+            {{ compatibilityMode ? "从历史快照拉取" : "自定义拉取" }}
           </v-btn>
         </div>
       </section>
@@ -73,7 +77,11 @@
           <v-icon aria-hidden="true" icon="mdi-cloud-upload-outline" size="28" />
           <h3>上传本机记录</h3>
         </div>
-        <p v-if="directoryScan?.publishExpectation">将本机祈愿与高难记录保存为远程快照。</p>
+        <p v-if="directoryScan?.publishExpectation">
+          {{
+            compatibilityMode ? "每次上传都保留已有快照。" : "将本机祈愿与高难记录保存为远程快照。"
+          }}
+        </p>
         <p v-else class="sync-unavailable">当前目录暂不能安全上传</p>
         <v-btn
           :disabled="!canPublishRecords"
@@ -82,7 +90,7 @@
           variant="flat"
           @click="sync('publish')"
         >
-          上传记录
+          {{ compatibilityMode ? "追加历史快照" : "上传记录" }}
         </v-btn>
       </section>
     </div>
@@ -108,6 +116,7 @@ const {
   scanIcon,
   scanTitle,
   canUseConnection,
+  compatibilityMode,
   busyOperation,
   refreshRemoteDirectory,
   canPullLatestRecords,

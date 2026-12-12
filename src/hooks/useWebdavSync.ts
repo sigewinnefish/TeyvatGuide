@@ -62,6 +62,7 @@ function registerWatchers(context: WebdavSyncContext): void {
     username,
     password,
     unsafeHttp,
+    compatibilityMode,
     connectionTestState,
     pullError,
     pullStats,
@@ -83,9 +84,31 @@ function registerWatchers(context: WebdavSyncContext): void {
   } = context;
 
   watch(
-    [serverAddress, username, password, unsafeHttp, () => appStore.useProxy, visible],
+    [
+      serverAddress,
+      username,
+      password,
+      unsafeHttp,
+      compatibilityMode,
+      () => appStore.useProxy,
+      visible,
+    ],
     () => {
       connectionTestState.value = "idle";
+    },
+    { flush: "sync" },
+  );
+
+  watch(
+    compatibilityMode,
+    (enabled, previousEnabled) => {
+      if (enabled === previousEnabled) return;
+      closeCredentialSession();
+      endpointVersion.value += 1;
+      historyId.value = "";
+      pullError.value = "";
+      invalidateDirectoryScan();
+      resetResult();
     },
     { flush: "sync" },
   );
@@ -114,6 +137,7 @@ function registerWatchers(context: WebdavSyncContext): void {
       credentialStatus.value = undefined;
       password.value = "";
       pendingCredentialSave.value = false;
+      compatibilityMode.value = false;
       invalidateDirectoryScan();
       directoryListing.value = null;
       browseError.value = "";
@@ -132,6 +156,7 @@ function registerWatchers(context: WebdavSyncContext): void {
       // 地址或账号改变后，手输密码不能用于新的连接。
       password.value = "";
       pendingCredentialSave.value = false;
+      compatibilityMode.value = false;
       invalidateDirectoryScan();
       directoryListing.value = null;
       if (currentAddress !== previousAddress) unsafeHttp.value = false;

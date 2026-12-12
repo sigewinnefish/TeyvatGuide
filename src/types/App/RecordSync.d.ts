@@ -25,9 +25,10 @@ declare namespace TGApp.App.RecordSync {
   /** 只读 WebDAV 目录列表。 @since Beta v0.14.2 */
   type SyncDirectoryListing = { directories: Array<string> };
 
-  /** 首次发布或上一次已验证的远程快照身份。 @since Beta v0.14.2 */
+  /** 发布条件。兼容模式只允许追加，不接受调用方指定的快照 ID。 @since Beta v0.14.2 */
   type PublishExpectation =
     | { kind: "empty" }
+    | { kind: "append" }
     | { kind: "resume"; snapshotId: string; sha256: string; hasManifest: boolean }
     | { kind: "existing"; snapshotId: string; sha256: string };
 
@@ -63,6 +64,7 @@ declare namespace TGApp.App.RecordSync {
     password: string | null;
     useProxy: boolean;
     unsafeHttp: boolean;
+    compatibilityMode: boolean;
     credentialSession?: string;
   };
 
@@ -77,6 +79,7 @@ declare namespace TGApp.App.RecordSync {
     historicalVerified: true;
     currentConfirmed: boolean;
     currentIssue: "conflict" | "auth" | "unknown" | null;
+    historyOnly?: true;
   };
 
   /** 只包含系统凭据状态和凭据绑定信息，不包含密码。 @since Beta v0.14.2 */

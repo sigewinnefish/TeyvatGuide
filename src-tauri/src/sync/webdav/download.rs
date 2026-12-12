@@ -32,21 +32,28 @@ async fn read_current_metadata(
 async fn read_snapshot_metadata(
   webdav: &Webdav,
   id: Option<Uuid>,
+  history_only: bool,
 ) -> SyncResult<(SnapshotMetadata, Option<String>)> {
   match id {
     Some(id) => match webdav.get(&manifest_filename(id), MAX_METADATA_BYTES).await? {
       Some(resource) => Ok((parse_metadata(&resource.bytes, Some(id))?, resource.last_modified)),
+      None if history_only => Err(HISTORY_NOT_FOUND),
       None => Ok((read_current_metadata(webdav, Some(id)).await?.ok_or(HISTORY_NOT_FOUND)?, None)),
     },
+    None if history_only => Err(INVALID_SNAPSHOT_ID),
     None => Ok((read_current_metadata(webdav, None).await?.ok_or(NOT_FOUND)?, None)),
   }
 }
 
-/// ID 拉取只在独立清单确实返回 404 时改读同 ID 的 current，仍须完整校验数据。
+/// 读取并完整校验指定模式下的快照内容。
 ///
 /// @since Beta v0.14.2
-async fn download_inner(webdav: Webdav, id: Option<Uuid>) -> SyncResult<DownloadedSnapshot> {
-  let (metadata, _) = read_snapshot_metadata(&webdav, id).await?;
+async fn download_inner(
+  webdav: Webdav,
+  id: Option<Uuid>,
+  history_only: bool,
+) -> SyncResult<DownloadedSnapshot> {
+  let (metadata, _) = read_snapshot_metadata(&webdav, id, history_only).await?;
   let snapshot = verified_snapshot(&webdav, &metadata).await?;
   Ok(DownloadedSnapshot {
     snapshot,
@@ -63,6 +70,7 @@ pub(crate) async fn download_snapshot_with_source(
   use_proxy: bool,
   unsafe_http: bool,
   snapshot_id: Option<String>,
+  history_only: bool,
 ) -> Result<DownloadedSnapshot, String> {
   let id = match snapshot_id {
     Some(id) => Some(parse_snapshot_id(&id).ok_or(INVALID_SNAPSHOT_ID)?),
@@ -70,7 +78,7 @@ pub(crate) async fn download_snapshot_with_source(
   };
   let webdav =
     create_webdav(address, username, password, use_proxy, unsafe_http).map_err(str::to_string)?;
-  timeout(OPERATION_TIMEOUT, download_inner(webdav, id))
+  timeout(OPERATION_TIMEOUT, download_inner(webdav, id, history_only))
     .await
     .map_err(|_| TIMEOUT.to_string())?
     .map_err(str::to_string)
@@ -83,9 +91,10 @@ async fn snapshot_summary_inner(
   snapshot_id: &str,
   id: Uuid,
   include_counts: bool,
+  history_only: bool,
 ) -> Result<SnapshotSummary, String> {
   let (metadata, modified_at) =
-    read_snapshot_metadata(webdav, Some(id)).await.map_err(str::to_owned)?;
+    read_snapshot_metadata(webdav, Some(id), history_only).await.map_err(str::to_owned)?;
   let counts = if include_counts {
     let snapshot = verified_snapshot(webdav, &metadata).await?;
     Some(validate_snapshot_counts(&snapshot)?)
@@ -125,14 +134,16 @@ async fn snapshot_summaries_inner(
   webdav: &Webdav,
   snapshot_ids: &[(String, Uuid)],
   include_counts: bool,
+  history_only: bool,
 ) -> Result<Vec<SnapshotSummary>, String> {
   let mut summaries = Vec::with_capacity(snapshot_ids.len());
   for (snapshot_id, id) in snapshot_ids {
-    let summary = match snapshot_summary_inner(webdav, snapshot_id, *id, include_counts).await {
-      Ok(summary) => summary,
-      Err(error) if is_snapshot_summary_fatal_error(&error) => return Err(error),
-      Err(error) => failed_snapshot_summary(snapshot_id, error),
-    };
+    let summary =
+      match snapshot_summary_inner(webdav, snapshot_id, *id, include_counts, history_only).await {
+        Ok(summary) => summary,
+        Err(error) if is_snapshot_summary_fatal_error(&error) => return Err(error),
+        Err(error) => failed_snapshot_summary(snapshot_id, error),
+      };
     summaries.push(summary);
   }
   Ok(summaries)
@@ -148,6 +159,7 @@ pub(crate) async fn snapshot_summaries(
   unsafe_http: bool,
   snapshot_ids: Vec<String>,
   include_counts: bool,
+  history_only: bool,
 ) -> Result<Vec<SnapshotSummary>, String> {
   if snapshot_ids.is_empty()
     || snapshot_ids.len() > 4
@@ -165,9 +177,12 @@ pub(crate) async fn snapshot_summaries(
     .map_err(str::to_owned)?;
   let webdav =
     create_webdav(address, username, password, use_proxy, unsafe_http).map_err(str::to_owned)?;
-  timeout(OPERATION_TIMEOUT, snapshot_summaries_inner(&webdav, &parsed_ids, include_counts))
-    .await
-    .map_err(|_| TIMEOUT.to_owned())?
+  timeout(
+    OPERATION_TIMEOUT,
+    snapshot_summaries_inner(&webdav, &parsed_ids, include_counts, history_only),
+  )
+  .await
+  .map_err(|_| TIMEOUT.to_owned())?
 }
 
 /// 只读核对指定 ID：匹配 current、独立清单和数据时才确认，不写入或导入。

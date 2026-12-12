@@ -88,6 +88,16 @@
         />
         <p>账号、密码和记录将明文传输，仅限可信网络。</p>
       </div>
+      <div class="sync-compatibility">
+        <v-checkbox
+          v-model="compatibilityMode"
+          :disabled="busy"
+          density="compact"
+          hide-details
+          label="兼容模式"
+        />
+        <p v-if="compatibilityMode">使用独立目录，每次上传新增一份快照，按历史列表或 ID 拉取。</p>
+      </div>
     </div>
   </div>
 </template>
@@ -117,6 +127,7 @@ const {
   credentialRemembered,
   canForgetCredential,
   unsafeHttp,
+  compatibilityMode,
   isHttp,
   busyOperation,
   setCredentialRemembered,
@@ -141,7 +152,7 @@ const {
 .sync-connection-options {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 6px;
 }
 
 .sync-credential-actions {
@@ -197,7 +208,17 @@ const {
   gap: 8px;
 }
 
-.sync-http {
+.sync-http,
+.sync-compatibility {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 12px;
+
+  .v-checkbox {
+    flex: 0 0 auto;
+  }
+
   :deep(.v-selection-control) {
     min-height: 28px;
   }
@@ -211,7 +232,6 @@ const {
     color: var(--box-text-2);
     font-size: 12px;
     line-height: 16px;
-    padding-inline-start: 32px;
   }
 }
 

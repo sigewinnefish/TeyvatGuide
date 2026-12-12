@@ -2,7 +2,7 @@
 //! @since Beta v0.14.2
 
 use super::super::data::{BusinessFingerprint, PreparedSnapshot, validate_snapshot_fingerprint};
-use super::directory::directory_listing_error_static;
+use super::directory::{directory_listing_error_static, scan_history_directory};
 use super::initial::{initial_expectation, probe_conditions};
 use super::snapshot::{
   digest, manifest_filename, parse_metadata, parse_snapshot_id, snapshot_filename,
@@ -11,16 +11,16 @@ use super::snapshot::{
 use super::transport::{Webdav, create_webdav, put_succeeded};
 use super::{
   CURRENT_FILE, CurrentIssue, DIRECTORY_CHANGED, INTEGRITY, INVALID_METADATA,
-  MANIFEST_FORMAT_VERSION, MAX_METADATA_BYTES, MAX_SNAPSHOT_BYTES, OPERATION_TIMEOUT,
-  PublishExpectation, PublishOutcome, SnapshotMetadata, SyncResult, TIMEOUT, TOO_LARGE,
-  UNSUPPORTED,
+  MANIFEST_FORMAT_VERSION, MAX_METADATA_BYTES, MAX_SNAPSHOT_BYTES, OBJECT_EXISTS,
+  OPERATION_TIMEOUT, PublishExpectation, PublishOutcome, SnapshotMetadata, SyncResult, TIMEOUT,
+  TOO_LARGE, UNSUPPORTED,
 };
 use reqwest::{
   StatusCode,
   header::{HeaderValue, IF_MATCH, IF_NONE_MATCH},
 };
 use std::future::Future;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 /// 已完成安全预检的 current；只在业务去重分支中携带业务指纹。
@@ -53,7 +53,7 @@ async fn preflight_publish(
   webdav: &Webdav,
   expectation: Option<&PublishExpectation>,
 ) -> SyncResult<PreflightPublish> {
-  if let Some(resource) = webdav.get(CURRENT_FILE, MAX_METADATA_BYTES).await? {
+  if let Some(resource) = webdav.get_for_publish(CURRENT_FILE).await? {
     if matches!(expectation, Some(PublishExpectation::Empty | PublishExpectation::Resume { .. })) {
       return Err(DIRECTORY_CHANGED);
     }
@@ -100,7 +100,7 @@ async fn confirm_current_unchanged(
 ) -> SyncResult<()> {
   let expected_etag = preflight.previous_etag.as_ref().ok_or(DIRECTORY_CHANGED)?;
   let expected_metadata = preflight.current_metadata.as_ref().ok_or(DIRECTORY_CHANGED)?;
-  let resource = timeout_at(deadline, webdav.get(CURRENT_FILE, MAX_METADATA_BYTES))
+  let resource = timeout_at(deadline, webdav.get_for_publish(CURRENT_FILE))
     .await
     .map_err(|_| TIMEOUT)??
     .ok_or(DIRECTORY_CHANGED)?;
@@ -134,7 +134,10 @@ async fn upload_history(
     }
     _ => (Uuid::new_v4(), false, false),
   };
-  probe_conditions(webdav).await?;
+  let append = matches!(expectation, Some(PublishExpectation::Append {}));
+  if !append {
+    probe_conditions(webdav).await?;
+  }
   let metadata = SnapshotMetadata {
     format_version: MANIFEST_FORMAT_VERSION,
     snapshot_id: id.to_string(),
@@ -144,7 +147,15 @@ async fn upload_history(
   };
   let pointer = serde_json::to_vec(&metadata).map_err(|_| INVALID_METADATA)?;
   let manifest = manifest_filename(id);
-  if !reuse_snapshot {
+  if append {
+    // UUID 由本次操作生成。两个文件名都必须先确认不存在，不复用任何远端 ID。
+    for name in [&metadata.snapshot_file, &manifest] {
+      if webdav.get(name, MAX_METADATA_BYTES).await?.is_some() {
+        return Err(OBJECT_EXISTS);
+      }
+    }
+    webdav.put_unique(&metadata.snapshot_file, snapshot.into_bytes()).await?;
+  } else if !reuse_snapshot {
     webdav.put_new(&metadata.snapshot_file, snapshot.into_bytes()).await?;
   }
   verified_snapshot(webdav, &metadata).await?;
@@ -152,7 +163,11 @@ async fn upload_history(
     verify_history_manifest(webdav, &metadata).await?;
     return Ok((metadata, pointer));
   }
-  webdav.put_new(&manifest, pointer.clone()).await?;
+  if append {
+    webdav.put_unique(&manifest, pointer.clone()).await?;
+  } else {
+    webdav.put_new(&manifest, pointer.clone()).await?;
+  }
   let stored_manifest = webdav.get(&manifest, MAX_METADATA_BYTES).await?.ok_or(INTEGRITY)?;
   if stored_manifest.bytes != pointer {
     return Err(INTEGRITY);
@@ -178,7 +193,7 @@ async fn publish_current(
     _ => return Err(CurrentIssue::Unknown),
   }
   let published = webdav
-    .get(CURRENT_FILE, MAX_METADATA_BYTES)
+    .get_for_publish(CURRENT_FILE)
     .await
     .map_err(|_| CurrentIssue::Unknown)?
     .ok_or(CurrentIssue::Unknown)?;
@@ -212,6 +227,17 @@ pub(crate) async fn upload_snapshot(
   .await
 }
 
+/// 在导出前和写入前重新核对兼容目录，不能从前端传入的选项推断目录安全。
+/// @since Beta v0.14.2
+async fn check_append_directory(webdav: &Webdav) -> SyncResult<()> {
+  if scan_history_directory(webdav).await?.publish_expectation
+    != Some(PublishExpectation::Append {})
+  {
+    return Err(DIRECTORY_CHANGED);
+  }
+  Ok(())
+}
+
 /// 生产发布入口同时保留本机业务指纹，用于确认 current 未变化时跳过上传。
 /// @since Beta v0.14.2
 pub(crate) async fn upload_snapshot_checked_prepared(
@@ -223,6 +249,30 @@ pub(crate) async fn upload_snapshot_checked_prepared(
   expectation: PublishExpectation,
   load_snapshot: impl Future<Output = Result<PreparedSnapshot, String>>,
 ) -> Result<PublishOutcome, String> {
+  if matches!(expectation, PublishExpectation::Append {}) {
+    let webdav =
+      create_webdav(address, username, password, use_proxy, unsafe_http).map_err(str::to_owned)?;
+    return timeout(OPERATION_TIMEOUT, async {
+      check_append_directory(&webdav).await?;
+      let prepared = load_snapshot.await?;
+      if prepared.snapshot.len() > MAX_SNAPSHOT_BYTES {
+        return Err(TOO_LARGE.to_owned());
+      }
+      check_append_directory(&webdav).await?;
+      let (metadata, _) = upload_history(&webdav, prepared.snapshot, Some(&expectation)).await?;
+      Ok(PublishOutcome {
+        snapshot_id: metadata.snapshot_id,
+        sha256: metadata.sha256,
+        historical_verified: true,
+        current_confirmed: false,
+        current_issue: None,
+        history_only: Some(true),
+        unchanged: None,
+      })
+    })
+    .await
+    .map_err(|_| TIMEOUT.to_owned())?;
+  }
   upload_snapshot_inner_with_payload(
     address,
     username,
@@ -276,6 +326,7 @@ async fn upload_snapshot_inner_with_payload(
           historical_verified: true,
           current_confirmed: true,
           current_issue: None,
+          history_only: None,
           unchanged: Some(true),
         }));
       }
@@ -305,6 +356,7 @@ async fn upload_snapshot_inner_with_payload(
     historical_verified: true,
     current_confirmed: current_issue.is_none(),
     current_issue,
+    history_only: None,
     unchanged: None,
   })
 }

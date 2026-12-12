@@ -79,3 +79,25 @@ fn sync_actions_keep_the_platform_and_window_boundary() {
     }
   }
 }
+
+/// 旧版连接默认使用标准模式，扫描结果不能独自切换上传方式。
+/// @since Beta v0.14.2
+#[test]
+fn append_requires_explicit_connection_mode_and_matching_scan() {
+  let mut args = serde_json::json!({
+    "address":"https://example.invalid/dav/", "username":"test", "password":null,
+    "useProxy":false, "unsafeHttp":false
+  });
+  let standard: Connection = serde_json::from_value(args.clone()).unwrap();
+  let append: PublishExpectation = serde_json::from_str(r#"{"kind":"append"}"#).unwrap();
+  assert!(standard.check_publish_mode(&append).is_err());
+  assert!(standard.check_publish_mode(&PublishExpectation::Empty).is_ok());
+  args["compatibilityMode"] = true.into();
+  let compatible: Connection = serde_json::from_value(args).unwrap();
+  assert!(compatible.check_publish_mode(&append).is_ok());
+  assert!(compatible.check_publish_mode(&PublishExpectation::Empty).is_err());
+  assert!(
+    serde_json::from_str::<PublishExpectation>(r#"{"kind":"append","snapshotId":"chosen"}"#)
+      .is_err()
+  );
+}

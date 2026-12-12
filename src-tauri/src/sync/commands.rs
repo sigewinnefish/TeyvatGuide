@@ -39,6 +39,19 @@ struct Connection {
   credential_session: Option<String>,
   use_proxy: bool,
   unsafe_http: bool,
+  #[serde(default)]
+  compatibility_mode: bool,
+}
+
+impl Connection {
+  /// 只有用户明确开启兼容模式且目录允许追加，才能走独立历史上传。
+  /// @since Beta v0.14.2
+  fn check_publish_mode(&self, expectation: &PublishExpectation) -> Result<(), &'static str> {
+    if self.compatibility_mode != matches!(expectation, PublishExpectation::Append {}) {
+      return Err("WEBDAV_DIRECTORY_CHANGED：同步模式已变化，请重新检查目录。");
+    }
+    Ok(())
+  }
 }
 
 /// 只有明确采用时才携带；记录内容仍按原 ID 从 WebDAV 重新读取。
@@ -277,6 +290,7 @@ async fn publish<R: Runtime>(
   if !permits_sync(std::env::consts::OS, window.label()) {
     return Err("SYNC_NOT_ALLOWED：只允许在 Windows 或 macOS 主窗口上传记录".into());
   }
+  connection.check_publish_mode(&expectation)?;
   let (_guard, password) = prepare_connection(&window, &mut connection).await?;
   upload_snapshot_checked_prepared(
     &connection.address,
@@ -301,6 +315,9 @@ async fn check_publish<R: Runtime>(
 ) -> Result<PublishCheck, String> {
   if !permits_sync(std::env::consts::OS, window.label()) {
     return Err("SYNC_NOT_ALLOWED：只允许在 Windows 或 macOS 主窗口核对发布结果".into());
+  }
+  if connection.compatibility_mode {
+    return Err("WEBDAV_UNSUPPORTED：兼容模式只保存历史快照，无需核对最新记录。".into());
   }
   let (_guard, password) = prepare_connection(&window, &mut connection).await?;
   check_remote_publish(
@@ -383,6 +400,7 @@ async fn scan_directory<R: Runtime>(
     password,
     connection.use_proxy,
     connection.unsafe_http,
+    connection.compatibility_mode,
   )
   .await
 }
@@ -408,6 +426,7 @@ async fn snapshot_summaries<R: Runtime>(
     connection.unsafe_http,
     snapshot_ids,
     include_counts,
+    connection.compatibility_mode,
   )
   .await
 }
@@ -437,6 +456,7 @@ async fn pull<R: Runtime>(
     connection.use_proxy,
     connection.unsafe_http,
     snapshot_id.clone(),
+    connection.compatibility_mode,
   )
   .await?;
   let stats = if let Some((sha256, policy)) = adoption {
