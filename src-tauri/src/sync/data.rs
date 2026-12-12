@@ -353,11 +353,11 @@ enum SyncConflictValue {
 /// @since Beta v0.14.2
 type Records = Vec<Vec<Map<String, Value>>>;
 
-/// 同一数据库读取事务生成的完整 v3 快照及其本机业务指纹。
+/// 同一事务生成的完整 v3 快照，只有更新已有 current 时需要去重指纹。
 /// @since Beta v0.14.2
 pub(crate) struct PreparedSnapshot {
   pub(crate) snapshot: String,
-  pub(crate) fingerprint: BusinessFingerprint,
+  pub(crate) fingerprint: Option<BusinessFingerprint>,
 }
 
 /// 已验证快照中四张同步表的记录数量。
@@ -393,12 +393,13 @@ pub(crate) async fn export_sync_snapshot_internal(
     .map_err(|error| if error == LIMIT { PUBLISH_LIMIT.into() } else { error })
 }
 
-/// 仅供生产发布流程使用；导出结果同时保留业务指纹，避免重新读取数据库或解析快照。
+/// 生产发布按需在同一次导出中计算指纹，避免重新读取数据库或解析快照。
 /// @since Beta v0.14.2
 pub(crate) async fn export_sync_snapshot_prepared_internal(
   instances: &DbInstances,
+  compare_existing: bool,
 ) -> Result<PreparedSnapshot, String> {
-  export_from_pool_prepared(&sqlite_pool(instances).await?)
+  export_from_pool_prepared(&sqlite_pool(instances).await?, compare_existing)
     .await
     .map_err(|error| if error == LIMIT { PUBLISH_LIMIT.into() } else { error })
 }

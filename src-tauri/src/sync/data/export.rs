@@ -21,12 +21,17 @@ pub(super) async fn export_from_pool(pool: &SqlitePool) -> Result<String, String
   export_from_pool_with_limits(pool, MAX_SNAPSHOT_NODES, MAX_ROWS).await
 }
 
-/// 使用同一读取事务导出快照并构造本机业务指纹；生产发布用此入口复用已解析记录。
+/// 仅与现有快照比较时才对已验证的记录排序和编码。
 /// @since Beta v0.14.2
 pub(super) async fn export_from_pool_prepared(
   pool: &SqlitePool,
+  compare_existing: bool,
 ) -> Result<PreparedSnapshot, String> {
-  export_from_pool_prepared_with_limits(pool, MAX_SNAPSHOT_NODES, MAX_ROWS).await
+  let (snapshot, records) =
+    export_records_from_pool_with_limits(pool, MAX_SNAPSHOT_NODES, MAX_ROWS).await?;
+  let fingerprint =
+    compare_existing.then(|| BusinessFingerprint::from_records(records)).transpose()?;
+  Ok(PreparedSnapshot { snapshot, fingerprint })
 }
 
 /// 使用指定预算导出固定 v3 快照；仅测试调整预算，生产入口沿用完整上限。
@@ -40,18 +45,6 @@ pub(super) async fn export_from_pool_with_limits(
   export_records_from_pool_with_limits(pool, max_nodes, max_rows)
     .await
     .map(|(snapshot, _)| snapshot)
-}
-
-/// 使用指定预算导出快照并构造本机业务指纹；仅测试调整预算。
-/// @since Beta v0.14.2
-pub(super) async fn export_from_pool_prepared_with_limits(
-  pool: &SqlitePool,
-  max_nodes: usize,
-  max_rows: usize,
-) -> Result<PreparedSnapshot, String> {
-  let (snapshot, records) = export_records_from_pool_with_limits(pool, max_nodes, max_rows).await?;
-  let fingerprint = BusinessFingerprint::from_records(records)?;
-  Ok(PreparedSnapshot { snapshot, fingerprint })
 }
 
 /// 在同一读取事务导出快照，并把业务校验后的四表记录交给调用方复用。

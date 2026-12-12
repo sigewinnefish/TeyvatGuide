@@ -282,6 +282,7 @@ async fn publish<R: Runtime>(
   }
   connection.check_publish_mode(&expectation)?;
   let (_guard, password) = prepare_connection(&window, &mut connection).await?;
+  let compare_existing = matches!(expectation, PublishExpectation::Existing { .. });
   upload_snapshot_checked_prepared(
     &connection.address,
     connection.username,
@@ -289,7 +290,7 @@ async fn publish<R: Runtime>(
     connection.use_proxy,
     connection.unsafe_http,
     expectation,
-    export_sync_snapshot_prepared_internal(&db_instances),
+    export_sync_snapshot_prepared_internal(&db_instances, compare_existing),
   )
   .await
 }

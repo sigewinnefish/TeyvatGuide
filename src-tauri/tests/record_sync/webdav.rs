@@ -391,6 +391,10 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ServerState>>) {
         });
         if let Some(status) = override_status {
           state.put_status_override = None;
+          // 模拟拒绝条件写入却仍然改写了探针正文的服务。
+          if status == 412 && name == initial::PROBE_FILE {
+            state.objects.get_mut(&name).unwrap().bytes = body;
+          }
           (status, b"private-response-user-secret".to_vec(), None)
         } else if !state.ignore_conditions && (none_failed || match_failed) {
           (412, Vec::new(), None)
@@ -1250,6 +1254,7 @@ fn publish_record(
   id: &str,
 ) -> Result<PublishOutcome, String> {
   use crate::sync::data::{PreparedSnapshot, validate_snapshot_fingerprint};
+  let compare_existing = matches!(expectation, PublishExpectation::Existing { .. });
   run(upload_snapshot_checked_prepared(
     &server.url(),
     "user".into(),
@@ -1266,7 +1271,8 @@ fn publish_record(
         }]
       }})
       .to_string();
-      let fingerprint = validate_snapshot_fingerprint(&snapshot)?;
+      let fingerprint =
+        compare_existing.then(|| validate_snapshot_fingerprint(&snapshot)).transpose()?;
       Ok(PreparedSnapshot { snapshot, fingerprint })
     },
   ))
@@ -2355,6 +2361,49 @@ fn compatibility_rejects_collisions_and_corrupt_readback() {
     let state = server.state.lock().unwrap();
     assert_eq!(state.next_revision, puts);
     assert!(!state.objects.contains_key(CURRENT_FILE));
+  }
+}
+
+/// 两次条件拒绝共用一次读回，任一请求实际改写探针都不能发布。
+/// @since Beta v0.14.2
+#[test]
+fn rejected_probe_writes_must_leave_the_original_bytes() {
+  for target in [PutTarget::DuplicateNoneMatch, PutTarget::StaleIfMatch] {
+    let server = FakeServer::new();
+    server.state.lock().unwrap().put_status_override = Some((target, 412));
+    assert_eq!(upload(&server, "stop").unwrap_err(), UNSUPPORTED);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.objects.len(), 1);
+    assert!(state.objects.contains_key(initial::PROBE_FILE));
+  }
+}
+
+/// 按向导路径记录请求预算。只在写入前做一次完整目录复检，仍保留发布后读回。
+/// @since Beta v0.14.2
+#[test]
+fn publish_request_budget_preserves_readback_and_deduplication() {
+  for compat in [false, true] {
+    let server = FakeServer::new();
+    for (index, id) in ["1", "2", "2"].into_iter().enumerate() {
+      refresh_listing(&server);
+      let scan = if compat { scan_compat(&server) } else { scan(&server) };
+      server.state.lock().unwrap().requests.clear();
+      let outcome = publish_record(&server, scan.publish_expectation.unwrap(), id).unwrap();
+      let state = server.state.lock().unwrap();
+      let expected = if compat { 10 } else { [17, 15, 4][index] };
+      assert_eq!(state.requests.len(), expected, "compat={compat}, upload={index}");
+      if !compat && index == 2 {
+        assert_eq!(outcome.unchanged, Some(true));
+        assert!(state.requests.iter().all(|(method, _)| method == "GET"));
+      } else {
+        let path = format!("/dav/teyvatguide-sync-{}", outcome.snapshot_id);
+        for suffix in [".json", ".manifest.json"] {
+          let file = format!("{path}{suffix}");
+          let written = state.requests.iter().position(|(m, p)| m == "PUT" && *p == file).unwrap();
+          assert!(state.requests[written + 1..].iter().any(|(m, p)| m == "GET" && *p == file));
+        }
+      }
+    }
   }
 }
 

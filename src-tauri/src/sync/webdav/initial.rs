@@ -139,11 +139,7 @@ pub(super) async fn probe_conditions(webdav: &Webdav) -> SyncResult<()> {
   if status != StatusCode::PRECONDITION_FAILED {
     return Err(probe_put_error(status));
   }
-  let after_none = webdav.get_for_publish(filename).await?.ok_or(UNSUPPORTED)?;
-  if after_none.bytes != original || after_none.etag.as_ref() != Some(&first_etag) {
-    return Err(UNSUPPORTED);
-  }
-
+  // 两次被拒写入使用同一新值，统一读回一次即可检查内容与标签是否仍为原值。
   let stale = HeaderValue::from_str(&format!("\"teyvatguide-invalid-{}\"", Uuid::new_v4()))
     .map_err(|_| UNSUPPORTED)?;
   if stale == first_etag {
@@ -153,8 +149,8 @@ pub(super) async fn probe_conditions(webdav: &Webdav) -> SyncResult<()> {
   if status != StatusCode::PRECONDITION_FAILED {
     return Err(probe_put_error(status));
   }
-  let after_stale = webdav.get_for_publish(filename).await?.ok_or(UNSUPPORTED)?;
-  if after_stale.bytes != original || after_stale.etag.as_ref() != Some(&first_etag) {
+  let unchanged = webdav.get_for_publish(filename).await?.ok_or(UNSUPPORTED)?;
+  if unchanged.bytes != original || unchanged.etag.as_ref() != Some(&first_etag) {
     return Err(UNSUPPORTED);
   }
 

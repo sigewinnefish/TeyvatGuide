@@ -644,6 +644,26 @@ fn role_combat_normalized_comparison_and_adoption_preserve_local_lineup() {
   });
 }
 
+/// 首次和兼容上传跳过业务指纹，仍生成完全相同的已校验快照。
+/// @since Beta v0.14.2
+#[test]
+fn only_existing_publications_need_a_business_fingerprint() {
+  tauri::async_runtime::block_on(async {
+    let db = pool().await;
+    seed_legacy_local(&db, &TABLES[0], &gacha("1", "123456789", "测试")).await;
+    let fresh = export_from_pool_prepared(&db, false).await.unwrap();
+    let existing = export_from_pool_prepared(&db, true).await.unwrap();
+    assert!(fresh.fingerprint.is_none());
+    assert_eq!(fresh.snapshot, existing.snapshot);
+    assert!(
+      existing
+        .fingerprint
+        .unwrap()
+        .matches(&validate_snapshot_fingerprint(&fresh.snapshot).unwrap())
+    );
+  });
+}
+
 /// 使用真实数据入口，仅替换 SQL 插件提供的池状态，不绕过采用参数或快照校验。
 /// @since Beta v0.14.2
 async fn adopt_from_pool(
