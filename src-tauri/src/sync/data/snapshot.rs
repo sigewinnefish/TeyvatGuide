@@ -9,8 +9,7 @@ use super::decode::{DecodeBudget, JsonShape, parse_bounded_json};
 use super::value::{array, date, digits, number, safe_text};
 use super::{
   INVALID, Kind, LEGACY_CHALLENGE, LIMIT, MAX_FIELD_BYTES, MAX_ROWS, MAX_SAFE_INTEGER,
-  MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_NODES, Records, SNAPSHOT_VERSION, TABLES, Table,
-  UNSUPPORTED_LINEUP, VERSION_UNSUPPORTED,
+  MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_NODES, Records, TABLES, Table, UNSUPPORTED_LINEUP,
 };
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -196,10 +195,9 @@ pub(super) fn validate_snapshot_with_limits(
 ) -> Result<Records, String> {
   let mut budget = DecodeBudget::new(max_nodes, max_rows);
   let root = parse_bounded_json(snapshot, MAX_SNAPSHOT_BYTES, JsonShape::Snapshot, &mut budget)?;
-  match root.get("version").and_then(Value::as_u64) {
-    Some(SNAPSHOT_VERSION) => {}
-    Some(_) => return Err(VERSION_UNSUPPORTED.into()),
-    None => return Err(INVALID.into()),
+  // 严格解码器已在读取 version 值时校验版本，这里只需确认该字段存在。
+  if root.get("version").is_none() {
+    return Err(INVALID.into());
   }
   decode_records(root, &mut budget)
 }

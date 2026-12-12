@@ -219,12 +219,6 @@ pub(super) fn numbers(obj: &Map<String, Value>, keys: &[&str], max: i64) -> bool
   keys.iter().all(|key| obj.get(*key).is_some_and(|value| number(value, max)))
 }
 
-/// 允许字段缺失；所有已出现的值必须通过原有约束。
-/// @since Beta v0.14.2
-pub(super) fn optional_field(value: Option<&Value>, validate: impl FnOnce(&Value) -> bool) -> bool {
-  value.is_none_or(validate)
-}
-
 /// 仅允许成对的游戏词条；其余字符按颜色规则检查，SQL 值由写入器参数绑定。
 /// @since Beta v0.14.2
 pub(super) fn marked_game_text(value: &Value, short_colors: bool) -> bool {

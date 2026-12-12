@@ -122,7 +122,8 @@ impl ChallengeObject {
   /// @since Beta v0.14.2
   fn fields(self) -> &'static [(&'static str, ChallengeRule)] {
     use ChallengeRule::{
-      Boolean, ElapsedSeconds, Image, Integer, LegacyNumericText, Object, Objects, OptionalNullableObject, Text, Texts,
+      Boolean, ElapsedSeconds, Image, Integer, LegacyNumericText, Object, Objects,
+      OptionalNullableObject, Text, Texts,
     };
     match self {
       Self::Mode => &[

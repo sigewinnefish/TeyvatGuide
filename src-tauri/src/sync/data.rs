@@ -258,6 +258,12 @@ pub(crate) struct SyncAdoptionRecord {
   pub(crate) decision: SyncAdoptionDecision,
 }
 
+/// 采用请求中的来源与冲突摘要均为 64 位十六进制文本。
+/// @since Beta v0.14.2
+pub(crate) fn valid_adoption_digest(value: &str) -> bool {
+  value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// 兼容整表基线并支持逐条例外的原子采用策略。
 /// @since Beta v0.14.2
 #[derive(Clone, Debug, Default)]
@@ -267,9 +273,22 @@ pub(crate) struct SyncAdoptionPolicy {
 }
 
 impl SyncAdoptionPolicy {
-  /// 将旧的整表采用参数转换成新策略，保持旧调用方的行为不变。
+  /// 在构造采用策略时检查整表基线和请求条数，事务内仍核对实际内容。
   /// @since Beta v0.14.2
-  pub(crate) fn from_bulk(expected: &SyncConflictBaselines) -> Self {
+  pub(crate) fn new(bulk_baselines: SyncConflictBaselines, record_count: usize) -> Option<Self> {
+    if (bulk_baselines.is_empty() && record_count == 0)
+      || record_count > MAX_CONFLICT_DETAILS
+      || !bulk_baselines.values().all(|digest| valid_adoption_digest(digest))
+    {
+      return None;
+    }
+    Some(Self { bulk_baselines, records: BTreeMap::new() })
+  }
+
+  /// 仅供底层整表采用测试构造既有策略。
+  /// @since Beta v0.14.2
+  #[cfg(test)]
+  fn from_bulk(expected: &SyncConflictBaselines) -> Self {
     Self { bulk_baselines: expected.clone(), records: BTreeMap::new() }
   }
 }
@@ -402,12 +421,8 @@ async fn adopt_sync_snapshot_internal(
   snapshot: &str,
   expected: &SyncConflictBaselines,
 ) -> Result<SyncImportStats, String> {
-  adopt_sync_snapshot_with_policy_internal(
-    instances,
-    snapshot,
-    &SyncAdoptionPolicy::from_bulk(expected),
-  )
-  .await
+  let policy = SyncAdoptionPolicy::new(expected.clone(), 0).ok_or(INVALID)?;
+  adopt_sync_snapshot_with_policy_internal(instances, snapshot, &policy).await
 }
 
 /// 仅供明确确认后的采用流程；以同一事务执行整表默认和逐条操作。
@@ -417,14 +432,6 @@ pub(crate) async fn adopt_sync_snapshot_with_policy_internal(
   snapshot: &str,
   policy: &SyncAdoptionPolicy,
 ) -> Result<SyncImportStats, String> {
-  if (policy.bulk_baselines.is_empty() && policy.records.is_empty())
-    || policy
-      .bulk_baselines
-      .values()
-      .any(|digest| digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-  {
-    return Err(INVALID.into());
-  }
   let rows = validate_snapshot(snapshot)?;
   import_into_pool_with_adoption_policy(
     &sqlite_pool(instances).await?,

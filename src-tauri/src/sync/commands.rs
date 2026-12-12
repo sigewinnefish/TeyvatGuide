@@ -4,10 +4,10 @@
 use super::credentials as sync_credentials;
 use super::credentials::CredentialStatus;
 use super::data::{
-  MAX_CONFLICT_DETAILS, SyncAdoptionDecision, SyncAdoptionPolicy, SyncAdoptionRecord,
-  SyncChallengeTable, SyncConflictBaselines, SyncConflictKey, SyncImportStats,
+  SyncAdoptionDecision, SyncAdoptionPolicy, SyncAdoptionRecord, SyncChallengeTable,
+  SyncConflictBaselines, SyncConflictKey, SyncImportStats,
   adopt_sync_snapshot_with_policy_internal, export_sync_snapshot_prepared_internal,
-  import_sync_snapshot_internal,
+  import_sync_snapshot_internal, valid_adoption_digest,
 };
 use super::webdav::{
   DirectoryScan, PublishCheck, PublishExpectation, PublishOutcome, SnapshotSource, SnapshotSummary,
@@ -77,25 +77,15 @@ struct AdoptionRecordRequest {
   decision: SyncAdoptionDecision,
 }
 
-/// 摘要使用 64 位 ASCII 十六进制编码。
-/// @since Beta v0.14.2
-fn valid_adoption_digest(value: &str) -> bool {
-  value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 impl AdoptionRequest {
   /// 在访问远程快照前拒绝空请求、异常标识、重复键和与整表默认相同的冗余选择。
   /// @since Beta v0.14.2
   fn into_policy(self) -> Result<(String, SyncAdoptionPolicy), &'static str> {
-    if !valid_adoption_digest(&self.sha256)
-      || (self.conflict_baselines.is_empty() && self.conflict_records.is_empty())
-      || self.conflict_records.len() > MAX_CONFLICT_DETAILS
-      || self.conflict_baselines.values().any(|value| !valid_adoption_digest(value))
-    {
+    if !valid_adoption_digest(&self.sha256) {
       return Err(INVALID_ADOPTION);
     }
-    let mut policy =
-      SyncAdoptionPolicy { bulk_baselines: self.conflict_baselines, ..Default::default() };
+    let mut policy = SyncAdoptionPolicy::new(self.conflict_baselines, self.conflict_records.len())
+      .ok_or(INVALID_ADOPTION)?;
     for record in self.conflict_records {
       let adopt_by_default = policy.bulk_baselines.contains_key(&record.table);
       if record.uid.is_empty()

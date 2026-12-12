@@ -2101,7 +2101,7 @@ fn legacy_snapshot_versions_reject_without_database_writes() {
   });
 }
 
-/// 同名临时表不能遮蔽主库或结构检查；有临时触发器时拒绝整包。
+/// 同名临时表不能遮蔽主库或结构检查；临时触发器阻止写入但不影响读取。
 /// @since Beta v0.14.2
 #[test]
 fn temporary_objects_cannot_redirect_writes() {
@@ -2131,10 +2131,52 @@ fn temporary_objects_cannot_redirect_writes() {
         .execute(&db).await.unwrap();
     let another = snapshot(vec![gacha("101", "123456789", "新增")], vec![], vec![], vec![]);
     assert!(import_into_pool(&db, &validate_snapshot(&another).unwrap()).await.is_err());
-    assert!(export_from_pool(&db).await.is_err());
+    assert_eq!(export_from_pool(&db).await.unwrap(), input);
     let main_count: i64 =
       sqlx::query_scalar("SELECT COUNT(*) FROM main.GachaRecords").fetch_one(&db).await.unwrap();
     assert_eq!(main_count, 1);
+  });
+}
+
+/// 普通表可只读导出；触发器和外键仍阻止补缺及采用，视图即使同列也不得读取。
+/// @since Beta v0.14.2
+#[test]
+fn only_read_only_exports_allow_write_constraints_on_ordinary_tables() {
+  tauri::async_runtime::block_on(async {
+    let uid = "123456789";
+    let local = snapshot(vec![], vec![], vec![combat(uid, 1)], vec![]);
+    let mut row = combat(uid, 1);
+    row["hasDetailData"] = json!(0);
+    let incoming = snapshot(vec![], vec![], vec![row], vec![]);
+    let extra = snapshot(vec![], vec![], vec![combat(uid, 2)], vec![]);
+    for (ddl, reason) in [
+      ("CREATE TRIGGER local_audit AFTER INSERT ON RoleCombat BEGIN SELECT 1; END", "触发器"),
+      ("ALTER TABLE main.RoleCombat ADD COLUMN parent TEXT REFERENCES GachaRecords(id)", "外键"),
+    ] {
+      let db = pool().await;
+      import_into_pool(&db, &validate_snapshot(&local).unwrap()).await.unwrap();
+      let preview = import_into_pool(&db, &validate_snapshot(&incoming).unwrap()).await.unwrap();
+      assert_eq!(preview.role_combat.conflicts, 1);
+      sqlx::query(ddl).execute(&db).await.unwrap();
+      assert_eq!(export_from_pool(&db).await.unwrap(), local);
+      let insert = import_into_pool(&db, &validate_snapshot(&extra).unwrap()).await;
+      let adopt = adopt_from_pool(&db, &incoming, &preview.conflict_baselines).await;
+      for result in [insert, adopt] {
+        let error = result.err().unwrap();
+        assert!(error.starts_with("SYNC_SCHEMA：RoleCombat") && error.contains(reason), "{error}");
+      }
+      assert_eq!(export_from_pool(&db).await.unwrap(), local);
+    }
+    let db = pool().await;
+    import_into_pool(&db, &validate_snapshot(&local).unwrap()).await.unwrap();
+    sqlx::raw_sql(
+      "ALTER TABLE main.RoleCombat RENAME TO StoredCombat;
+       CREATE VIEW main.RoleCombat AS SELECT * FROM StoredCombat;",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    assert!(export_from_pool(&db).await.unwrap_err().contains("缺少普通数据表"));
   });
 }
 
@@ -3441,6 +3483,11 @@ fn legacy_challenge_numeric_dps_exports_as_text_without_rewriting_source() {
     text["type"] = json!(2);
     text["dps"] = json!("001.2500");
     avatars.push(text);
+    for value in [json!(1.0), json!(-0.0), json!(9_007_199_254_740_993_u64)] {
+      let mut avatar = avatars[0].clone();
+      avatar["dps"] = value;
+      avatars.push(avatar);
+    }
     row["single"] = json!(single.to_string());
     row["mp"] = json!(mp.to_string());
     assert!(validate_snapshot(&snapshot(vec![], vec![], vec![], vec![row.clone()])).is_err());
@@ -3455,6 +3502,9 @@ fn legacy_challenge_numeric_dps_exports_as_text_without_rewriting_source() {
     let mut canonical = row.clone();
     single["challenge"][0]["best_avatar"][0]["dps"] = json!("1234567");
     mp["challenge"][0]["best_avatar"][0]["dps"] = json!("45.125");
+    mp["challenge"][0]["best_avatar"][2]["dps"] = json!("1");
+    mp["challenge"][0]["best_avatar"][3]["dps"] = json!("0");
+    mp["challenge"][0]["best_avatar"][4]["dps"] = json!("9007199254740993");
     canonical["single"] = json!(single.to_string());
     canonical["mp"] = json!(mp.to_string());
     assert_eq!(exported, snapshot(vec![], vec![], vec![], vec![canonical.clone()]));

@@ -1,7 +1,7 @@
 //! 深境螺旋排名、角色、半场和楼层的同步校验。
 //! @since Beta v0.14.2
 
-use super::value::{array, date, number, numbers, object, optional_field, safe_image, safe_text};
+use super::value::{array, date, number, numbers, object, safe_image, safe_text};
 use serde_json::Value;
 
 pub(super) const ABYSS_RANK_FIELDS: [&str; 6] = [
@@ -19,7 +19,7 @@ pub(super) fn abyss_rank(value: &Value) -> bool {
   let Some(o) = object(value, &["id", "value"], &["star"]) else {
     return false;
   };
-  numbers(o, &["id", "value"], 1_000_000_000) && optional_field(o.get("star"), |v| number(v, 5))
+  numbers(o, &["id", "value"], 1_000_000_000) && o.get("star").is_none_or(|v| number(v, 5))
 }
 
 /// 验证深渊角色条目。

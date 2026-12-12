@@ -3,8 +3,7 @@
 
 use super::MAX_ARRAY;
 use super::value::{
-  array, digits, integer_number, marked_game_text, number, numbers, object, optional_field,
-  safe_image, safe_text,
+  array, digits, integer_number, marked_game_text, number, numbers, object, safe_image, safe_text,
 };
 use chrono::{DateTime, Datelike, Utc};
 use serde_json::Value;
@@ -42,12 +41,12 @@ pub(super) fn combat_stat(value: &Value) -> bool {
   let difficulty = integer_number(&o["difficulty_id"], 5);
   let tarot_valid = match difficulty {
     Some(5) => o.get("tarot_finished_cnt").is_some_and(|value| number(value, 1_000_000)),
-    Some(0..=4) => optional_field(o.get("tarot_finished_cnt"), |value| number(value, 1_000_000)),
+    Some(0..=4) => o.get("tarot_finished_cnt").is_none_or(|value| number(value, 1_000_000)),
     _ => false,
   };
   numbers(o, &["max_round_id", "heraldry", "medal_num"], 1_000_000)
     && tarot_valid
-    && OPTIONAL_COMBAT_STATS.iter().all(|key| optional_field(o.get(*key), |v| number(v, 1_000_000)))
+    && OPTIONAL_COMBAT_STATS.iter().all(|key| o.get(*key).is_none_or(|v| number(v, 1_000_000)))
     && array(&o["get_medal_round_list"], |v| number(v, 1))
 }
 
@@ -77,7 +76,7 @@ fn combat_avatar_mini(value: &Value) -> bool {
     return false;
   };
   number(&o["avatar_id"], 1_000_000_000)
-    && optional_field(o.get("avatar_icon"), safe_image)
+    && o.get("avatar_icon").is_none_or(safe_image)
     && (safe_text(&o["value"]) || number(&o["value"], 1_000_000_000))
     && o.get("rarity").is_none_or(|v| number(v, 5))
 }
@@ -104,10 +103,10 @@ fn combat_fight(value: &Value) -> bool {
   ) else {
     return false;
   };
-  COMBAT_FIGHT_SUMMARIES.iter().all(|key| optional_field(o.get(*key), combat_avatar_or_null))
-    && optional_field(o.get("shortest_avatar_list"), |value| {
-      value.is_null() || array(value, combat_avatar_mini)
-    })
+  COMBAT_FIGHT_SUMMARIES.iter().all(|key| o.get(*key).is_none_or(combat_avatar_or_null))
+    && o
+      .get("shortest_avatar_list")
+      .is_none_or(|value| value.is_null() || array(value, combat_avatar_mini))
     && number(&o["total_use_time"], 1_000_000)
     && o["is_show_battle_stats"].is_boolean()
 }
@@ -120,8 +119,8 @@ fn combat_card(value: &Value) -> bool {
   };
   safe_image(&o["icon"])
     && safe_text(&o["name"])
-    && optional_field(o.get("desc"), |v| combat_display_text(v))
-    && optional_field(o.get("is_enhanced"), Value::is_boolean)
+    && o.get("desc").is_none_or(combat_display_text)
+    && o.get("is_enhanced").is_none_or(Value::is_boolean)
     && number(&o["id"], 1_000_000_000)
 }
 
@@ -133,7 +132,7 @@ pub(super) fn combat_effect(value: &Value) -> bool {
   };
   safe_image(&o["icon"])
     && combat_display_text(&o["name"])
-    && marked_game_text(&o["desc"], true)
+    && combat_display_text(&o["desc"])
     && o.get("links").is_none_or(combat_effect_links)
 }
 

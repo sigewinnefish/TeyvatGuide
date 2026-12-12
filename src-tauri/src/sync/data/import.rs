@@ -1,6 +1,8 @@
 //! 有预算和期限的四表补缺、冲突采用与原子事务。
 //! @since Beta v0.14.2
 
+#[cfg(test)]
+use super::SyncConflictBaselines;
 use super::TableKind;
 use super::combat::combat_detail;
 use super::conflict::{
@@ -17,8 +19,8 @@ use super::schema::{
 use super::{
   COMPARISON_LIMIT, CONFLICT_STALE, DATABASE, IMPORT_DURATION, IMPORT_TIMEOUT, INVALID, LIMIT,
   MAX_CONFLICT_DETAILS, MAX_FIELD_BYTES, MAX_IMPORT_COMPARISON_BYTES, Records,
-  SyncAdoptionDecision, SyncAdoptionPolicy, SyncChallengeTable, SyncConflictBaselines,
-  SyncConflictKey, SyncImportStats, TABLES, Table, UNSUPPORTED_LINEUP,
+  SyncAdoptionDecision, SyncAdoptionPolicy, SyncChallengeTable, SyncConflictKey, SyncImportStats,
+  TABLES, Table, UNSUPPORTED_LINEUP,
 };
 use serde_json::{Map, Value};
 use sqlx::{Connection, Sqlite, SqlitePool, Transaction, pool::PoolConnection};
@@ -381,28 +383,31 @@ pub(super) async fn import_into_pool(
   pool: &SqlitePool,
   records: &Records,
 ) -> Result<SyncImportStats, String> {
-  import_into_pool_with_limits(
+  import_into_pool_with_adoption_policy(
     pool,
     records,
+    None,
     MAX_IMPORT_COMPARISON_BYTES,
     Instant::now() + IMPORT_DURATION,
   )
   .await
 }
 
-/// 过期不开始提交；SQLite 取得提交锁后再检查一次，不用异步超时打断原子提交。
+/// 仅测试补缺时调整预算和期限。
 /// @since Beta v0.14.2
+#[cfg(test)]
 pub(super) async fn import_into_pool_with_limits(
   pool: &SqlitePool,
   records: &Records,
   comparison_bytes: usize,
   deadline: Instant,
 ) -> Result<SyncImportStats, String> {
-  import_into_pool_with_policy(pool, records, None, comparison_bytes, deadline).await
+  import_into_pool_with_adoption_policy(pool, records, None, comparison_bytes, deadline).await
 }
 
-/// 旧整表参数的兼容包装器；新调用方使用 `import_into_pool_with_adoption_policy`。
+/// 仅测试整表采用时由冲突基线构造策略。
 /// @since Beta v0.14.2
+#[cfg(test)]
 pub(super) async fn import_into_pool_with_policy(
   pool: &SqlitePool,
   records: &Records,
