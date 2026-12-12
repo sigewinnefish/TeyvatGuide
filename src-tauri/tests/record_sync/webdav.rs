@@ -1649,6 +1649,38 @@ fn valid_directory_listing() -> Vec<u8> {
   br#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#.to_vec()
 }
 
+/// RFC 4918 允许三个层级附带说明。说明不能替代目录字段，也不能加入新的响应。
+/// @since Beta v0.14.2
+#[test]
+fn directory_descriptions_accept_text_without_relaxing_structure() {
+  let base = url::Url::parse("https://example.invalid/dav/").unwrap();
+  let xml = String::from_utf8(valid_directory_listing()).unwrap();
+  let parse = |body: &str| listing::parse_directory_listing(&base, body.as_bytes());
+  let mut combined = xml.clone();
+  for end in ["</d:multistatus>", "</d:response>", "</d:propstat>"] {
+    let note = "<d:responsedescription>OK &amp; <![CDATA[<extra/>]]></d:responsedescription>";
+    combined = combined.replace(end, &format!("{note}{end}"));
+    let empty = xml.replace(end, &format!("<d:responsedescription/>{end}"));
+    assert!(parse(&empty).unwrap().entries.is_empty());
+    for invalid in [
+      format!("{note}{note}"),
+      "<d:responsedescription><d:href>/dav/</d:href></d:responsedescription>".to_owned(),
+      "<x:responsedescription xmlns:x='urn:other'/>".to_owned(),
+    ] {
+      assert!(parse(&xml.replace(end, &format!("{invalid}{end}"))).is_err());
+    }
+  }
+  assert!(parse(&combined).unwrap().entries.is_empty());
+  for invalid in [
+    combined.replace("<d:href>/dav/</d:href>", ""),
+    combined.replace("/dav/", "/other/"),
+    combined.replace("200 OK", "403 Forbidden"),
+    combined.replace("<d:collection/>", ""),
+  ] {
+    assert!(parse(&invalid).is_err());
+  }
+}
+
 /// 只读连接测试区分成功、未允许的 HTTP 和认证失败，且不写入远程对象。
 ///
 /// @since Beta v0.14.2

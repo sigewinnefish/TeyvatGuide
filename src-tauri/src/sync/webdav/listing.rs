@@ -48,17 +48,20 @@ struct ParsedPropstat {
   modified_at: Option<String>,
 }
 
-/// 解析 WebDAV 多状态响应；只接受 DAV 命名空间和可证明的直接子项。
+/// 解析 WebDAV 多状态响应，只接受 DAV 命名空间和可证明的直接子项。
+/// multistatus、response 和 propstat 末尾可有一条纯文本说明，不参与目录判定。
 /// @since Beta v0.14.2
 pub(super) fn parse_directory_listing(base: &Url, body: &[u8]) -> Result<DirectoryListing, ()> {
   let mut reader = NsReader::from_reader(Cursor::new(body));
   reader.config_mut().trim_text(false);
+  reader.config_mut().expand_empty_elements = true;
   reader.config_mut().check_end_names = true;
   reader.config_mut().check_comments = true;
   reader.resolver_mut().set_max_namespace_bindings(16);
   let mut buffer = Vec::new();
   let mut saw_root = false;
   let mut root_closed = false;
+  let mut described = false;
   let mut responses = Vec::new();
 
   loop {
@@ -69,7 +72,7 @@ pub(super) fn parse_directory_listing(base: &Url, body: &[u8]) -> Result<Directo
       Event::Text(text) if root_closed && text.as_ref().trim().is_empty() => {}
       Event::Comment(_) if root_closed => {}
       Event::Start(start) => {
-        if root_closed {
+        if root_closed || described {
           return Err(());
         }
         let local = dav_element_name(&reader, start.name())?;
@@ -79,11 +82,14 @@ pub(super) fn parse_directory_listing(base: &Url, body: &[u8]) -> Result<Directo
             return Err(());
           }
           saw_root = true;
+        } else if local == "responsedescription" {
+          read_text_element(&mut reader, "responsedescription", &mut buffer)?;
+          described = true;
         } else if local == "response" {
           if responses.len() >= MAX_DIRECTORY_RESPONSES {
             return Err(());
           }
-          responses.push(parse_directory_response(&mut reader, start.into_owned(), &mut buffer)?);
+          responses.push(parse_directory_response(&mut reader, &mut buffer)?);
         } else {
           return Err(());
         }
@@ -159,28 +165,32 @@ pub(super) fn parse_directory_listing(base: &Url, body: &[u8]) -> Result<Directo
 /// @since Beta v0.14.2
 fn parse_directory_response<R: BufRead>(
   reader: &mut NsReader<R>,
-  _start: BytesStart<'static>,
   buffer: &mut Vec<u8>,
 ) -> Result<ParsedDirectoryResponse, ()> {
   let mut href = None;
   let mut propstat = None;
+  let mut described = false;
   loop {
     let event = reader.read_event_into(buffer).map_err(|_| ())?;
     match event {
-      Event::Start(start) => {
+      Event::Start(start) if !described => {
         let local = dav_element_name(reader, start.name())?;
         validate_element_attributes(&start)?;
         match local {
           "href" if href.is_none() => {
-            href = Some(read_text_element(reader, "href", start.into_owned(), buffer)?);
+            href = Some(read_text_element(reader, "href", buffer)?);
           }
           "propstat" => {
-            if let Some(parsed) = parse_propstat(reader, start.into_owned(), buffer)? {
+            if let Some(parsed) = parse_propstat(reader, buffer)? {
               if propstat.is_some() {
                 return Err(());
               }
               propstat = Some(parsed);
             }
+          }
+          "responsedescription" => {
+            read_text_element(reader, "responsedescription", buffer)?;
+            described = true;
           }
           _ => return Err(()),
         }
@@ -209,23 +219,27 @@ fn parse_directory_response<R: BufRead>(
 /// @since Beta v0.14.2
 fn parse_propstat<R: BufRead>(
   reader: &mut NsReader<R>,
-  _start: BytesStart<'static>,
   buffer: &mut Vec<u8>,
 ) -> Result<Option<ParsedPropstat>, ()> {
   let mut prop = None;
   let mut status = None;
+  let mut described = false;
   loop {
     let event = reader.read_event_into(buffer).map_err(|_| ())?;
     match event {
-      Event::Start(start) => {
+      Event::Start(start) if !described => {
         let local = dav_element_name(reader, start.name())?;
         validate_element_attributes(&start)?;
         match local {
           "prop" if prop.is_none() => {
-            prop = Some(parse_prop(reader, start.into_owned(), buffer)?);
+            prop = Some(parse_prop(reader, buffer)?);
           }
           "status" if status.is_none() => {
-            status = Some(read_text_element(reader, "status", start.into_owned(), buffer)?);
+            status = Some(read_text_element(reader, "status", buffer)?);
+          }
+          "responsedescription" => {
+            read_text_element(reader, "responsedescription", buffer)?;
+            described = true;
           }
           _ => return Err(()),
         }
@@ -250,7 +264,6 @@ fn parse_propstat<R: BufRead>(
 /// @since Beta v0.14.2
 fn parse_prop<R: BufRead>(
   reader: &mut NsReader<R>,
-  _start: BytesStart<'static>,
   buffer: &mut Vec<u8>,
 ) -> Result<Option<ParsedPropstat>, ()> {
   let mut modified_at = None;
@@ -267,23 +280,12 @@ fn parse_prop<R: BufRead>(
             return Err(());
           }
           resource_type_seen = true;
-          collection = parse_resource_type(reader, start.into_owned(), buffer)?;
+          collection = parse_resource_type(reader, buffer)?;
         } else if local == Some("getlastmodified") {
-          let raw = read_text_element(reader, "getlastmodified", start.into_owned(), buffer)?;
+          let raw = read_text_element(reader, "getlastmodified", buffer)?;
           modified_at = super::transport::normalize_modified_time(&raw);
         } else {
-          skip_dav_element(reader, start.into_owned(), buffer)?;
-        }
-      }
-      Event::Empty(empty) => {
-        if dav_element_name(reader, empty.name()).ok() == Some("resourcetype") {
-          if resource_type_seen {
-            return Err(());
-          }
-          validate_element_attributes(&empty)?;
-          resource_type_seen = true;
-        } else {
-          validate_element_attributes(&empty)?;
+          skip_dav_element(reader, buffer)?;
         }
       }
       Event::End(end) => {
@@ -304,7 +306,6 @@ fn parse_prop<R: BufRead>(
 /// @since Beta v0.14.2
 fn parse_resource_type<R: BufRead>(
   reader: &mut NsReader<R>,
-  _start: BytesStart<'static>,
   buffer: &mut Vec<u8>,
 ) -> Result<bool, ()> {
   let mut collection = false;
@@ -318,14 +319,7 @@ fn parse_resource_type<R: BufRead>(
           return Err(());
         }
         collection = true;
-        ensure_empty_element(reader, "collection", start.into_owned(), buffer)?;
-      }
-      Event::Empty(empty) => {
-        if dav_element_name(reader, empty.name())? != "collection" || collection {
-          return Err(());
-        }
-        validate_element_attributes(&empty)?;
-        collection = true;
+        ensure_empty_element(reader, "collection", buffer)?;
       }
       Event::End(end) => {
         if dav_element_name(reader, end.name())? != "resourcetype" {
@@ -343,11 +337,7 @@ fn parse_resource_type<R: BufRead>(
 
 /// 跳过任意 DAV 属性，同时继续验证命名空间、属性和 XML 嵌套。
 /// @since Beta v0.14.2
-fn skip_dav_element<R: BufRead>(
-  reader: &mut NsReader<R>,
-  _start: BytesStart<'static>,
-  buffer: &mut Vec<u8>,
-) -> Result<(), ()> {
+fn skip_dav_element<R: BufRead>(reader: &mut NsReader<R>, buffer: &mut Vec<u8>) -> Result<(), ()> {
   let mut depth = 1usize;
   while depth > 0 {
     let event = reader.read_event_into(buffer).map_err(|_| ())?;
@@ -359,9 +349,6 @@ fn skip_dav_element<R: BufRead>(
           return Err(());
         }
       }
-      Event::Empty(empty) => {
-        validate_element_attributes(&empty)?;
-      }
       Event::End(end) => {
         let _ = end;
         depth -= 1;
@@ -370,7 +357,9 @@ fn skip_dav_element<R: BufRead>(
       Event::GeneralRef(reference) => {
         decode_general_reference(reference.as_ref())?;
       }
-      Event::Decl(_) | Event::PI(_) | Event::DocType(_) | Event::Eof => return Err(()),
+      Event::Empty(_) | Event::Decl(_) | Event::PI(_) | Event::DocType(_) | Event::Eof => {
+        return Err(());
+      }
     }
     buffer.clear();
   }
@@ -382,7 +371,6 @@ fn skip_dav_element<R: BufRead>(
 fn ensure_empty_element<R: BufRead>(
   reader: &mut NsReader<R>,
   expected: &str,
-  _start: BytesStart<'static>,
   buffer: &mut Vec<u8>,
 ) -> Result<(), ()> {
   match reader.read_event_into(buffer).map_err(|_| ())? {
@@ -396,7 +384,6 @@ fn ensure_empty_element<R: BufRead>(
 fn read_text_element<R: BufRead>(
   reader: &mut NsReader<R>,
   expected: &str,
-  _start: BytesStart<'static>,
   buffer: &mut Vec<u8>,
 ) -> Result<String, ()> {
   let mut text = String::new();
