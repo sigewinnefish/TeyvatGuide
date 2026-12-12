@@ -209,6 +209,7 @@ impl Webdav {
       StatusCode::NOT_FOUND | StatusCode::GONE => {
         Err(DirectoryListingError::Fixed(DIRECTORY_NOT_FOUND))
       }
+      StatusCode::FORBIDDEN if include_children => Err(DirectoryListingError::ChildrenForbidden),
       StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(DirectoryListingError::Fixed(AUTH)),
       status if status.is_redirection() => Err(DirectoryListingError::Fixed(REDIRECT)),
       _ => Err(DirectoryListingError::Fixed(status_error(status))),
@@ -219,6 +220,17 @@ impl Webdav {
   /// @since Beta v0.14.2
   pub(super) async fn list_depth_one(&self) -> Result<DirectoryListing, DirectoryListingError> {
     self.list_depth(true).await
+  }
+
+  /// 用 GET 单独检查标准同步文件，不下载正文。只有明确的 404 表示文件不存在。
+  /// @since Beta v0.14.2
+  pub(super) async fn file_exists(&self, filename: &str) -> SyncResult<bool> {
+    let response = self.request(Method::GET, filename)?.send().await.map_err(network_error)?;
+    match response.status() {
+      StatusCode::NOT_FOUND => Ok(false),
+      StatusCode::OK => Ok(true),
+      status => Err(status_error(status)),
+    }
   }
 
   /// 读取一个文件；404 与其他错误明确区分，响应大小受到限制。

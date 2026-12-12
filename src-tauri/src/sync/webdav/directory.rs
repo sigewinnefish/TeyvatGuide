@@ -2,11 +2,12 @@
 //! @since Beta v0.14.2
 
 use super::super::data::validate_snapshot_for_directory;
+use super::initial::PROBE_FILE;
 use super::listing::recognized_history_ids;
 use super::snapshot::{parse_metadata, verified_snapshot, verify_history_manifest};
 use super::transport::{Webdav, create_webdav, unique_filename_id};
 use super::{
-  CURRENT_FILE, CURRENT_INVALID_MESSAGE, CURRENT_READY, DIRECTORY_UNSUPPORTED, DirectoryScan,
+  AUTH, CURRENT_FILE, CURRENT_INVALID_MESSAGE, CURRENT_READY, DIRECTORY_UNSUPPORTED, DirectoryScan,
   DirectoryScanKind, INTEGRITY, INVALID_METADATA, OPERATION_TIMEOUT, PublishExpectation,
   RESPONSE_TOO_LARGE, SyncResult, TIMEOUT, VERSION_UNSUPPORTED,
 };
@@ -17,6 +18,7 @@ use tokio::time::timeout;
 pub(super) enum DirectoryListingError {
   Unsupported,
   Invalid,
+  ChildrenForbidden,
   Fixed(&'static str),
 }
 
@@ -87,6 +89,11 @@ pub(crate) async fn scan_directory(
 pub(super) async fn scan_history_directory(webdav: &Webdav) -> SyncResult<DirectoryScan> {
   let listing = match webdav.list_depth_one().await {
     Ok(listing) => Some(listing),
+    Err(DirectoryListingError::ChildrenForbidden) => {
+      // 第一步验证的地址可能是父目录。必须重新确认所选目录本身可读。
+      webdav.list_depth(false).await.map_err(directory_listing_error_static)?;
+      None
+    }
     Err(DirectoryListingError::Unsupported | DirectoryListingError::Invalid) => None,
     Err(DirectoryListingError::Fixed(error)) => return Err(error),
   };
@@ -98,7 +105,8 @@ pub(super) async fn scan_history_directory(webdav: &Webdav) -> SyncResult<Direct
     Some(items)
       if items.iter().any(|item| {
         item.collection || !item.selectable || unique_filename_id(&item.name).is_none()
-      }) =>
+      }) || webdav.file_exists(CURRENT_FILE).await?
+        || webdav.file_exists(PROBE_FILE).await? =>
     {
       (
         DirectoryScanKind::Foreign,
@@ -139,6 +147,7 @@ fn directory_listing_error(error: DirectoryListingError) -> String {
 pub(super) fn directory_listing_error_static(error: DirectoryListingError) -> &'static str {
   match error {
     DirectoryListingError::Unsupported | DirectoryListingError::Invalid => DIRECTORY_UNSUPPORTED,
+    DirectoryListingError::ChildrenForbidden => AUTH,
     DirectoryListingError::Fixed(error) => error,
   }
 }
@@ -188,8 +197,8 @@ async fn scan_directory_inner(webdav: &Webdav) -> SyncResult<DirectoryScan> {
   let listing = match webdav.list_depth_one().await {
     Ok(listing) => Some(listing),
     Err(DirectoryListingError::Unsupported | DirectoryListingError::Invalid) => None,
-    Err(DirectoryListingError::Fixed(_)) if current_invalid || current_metadata.is_some() => None,
-    Err(DirectoryListingError::Fixed(error)) => return Err(error),
+    Err(_) if current_invalid || current_metadata.is_some() => None,
+    Err(error) => return Err(directory_listing_error_static(error)),
   };
   let history_listed = listing.is_some();
   let history_ids = listing

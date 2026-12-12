@@ -161,6 +161,7 @@ struct ServerState {
   objects: HashMap<String, Object>,
   next_revision: u64,
   directory_status: Option<u16>,
+  children_status: Option<u16>,
   directory_body: Option<Vec<u8>>,
   disconnect_current_get: bool,
   get_status_override: Option<(String, u16)>,
@@ -303,6 +304,11 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ServerState>>) {
         has_test_auth && headers.get("depth").is_some_and(|value| value == "0");
       let status =
         state.directory_status.unwrap_or(if state.directory_body.is_some() { 207 } else { 405 });
+      let status = if headers.get("depth").is_some_and(|value| value == "1") {
+        state.children_status.unwrap_or(status)
+      } else {
+        status
+      };
       let output =
         state.directory_body.clone().unwrap_or_else(|| b"private-response-user-secret".to_vec());
       (status, output, None)
@@ -2104,6 +2110,100 @@ fn compatibility_blocks_ambiguous_directories_before_put() {
     assert!(scan_compat(&server).publish_expectation.is_none());
     assert_eq!(publish_record(&server, old, "1").unwrap_err(), DIRECTORY_CHANGED);
     assert!(server.state.lock().unwrap().requests.iter().all(|(m, _)| m != "PUT"));
+  }
+}
+
+/// 目录缓存仍报告空目录时，直接可读的标准指针或探针也必须阻止追加。
+/// @since Beta v0.14.2
+#[test]
+fn compatibility_checks_standard_files_even_when_listing_is_stale() {
+  for marker in [CURRENT_FILE, initial::PROBE_FILE] {
+    let server = FakeServer::new();
+    refresh_listing(&server);
+    let allowed = scan_compat(&server).publish_expectation.unwrap();
+    let mut state = server.state.lock().unwrap();
+    state.objects.insert(marker.into(), Object { bytes: b"occupied".to_vec(), revision: 1 });
+    drop(state);
+    let scan = scan_compat(&server);
+    assert!(matches!(scan.kind, DirectoryScanKind::Foreign));
+    assert!(scan.publish_expectation.is_none());
+    assert_eq!(publish_record(&server, allowed, "1").unwrap_err(), DIRECTORY_CHANGED);
+    let state = server.state.lock().unwrap();
+    assert!(state.requests.iter().all(|(method, _)| method != "PUT"));
+    assert_eq!(state.objects[marker].bytes, b"occupied");
+  }
+}
+
+/// 标准文件探测的异常响应不能视为 404，失败时不得发出 PUT。
+/// @since Beta v0.14.2
+#[test]
+fn compatibility_requires_definite_absence_of_standard_files() {
+  for (status, error) in [(401, AUTH), (403, AUTH), (302, REDIRECT), (500, HTTP_ERROR)] {
+    let server = FakeServer::new();
+    refresh_listing(&server);
+    server.state.lock().unwrap().get_status_override = Some((initial::PROBE_FILE.into(), status));
+    assert_eq!(publish_record(&server, PublishExpectation::Append {}, "1").unwrap_err(), error);
+    assert!(server.state.lock().unwrap().requests.iter().all(|(method, _)| method != "PUT"));
+  }
+}
+
+/// 无权枚举时只开放按 ID 读取，并在实际选中的目录重新确认访问权限。
+/// @since Beta v0.14.2
+#[test]
+fn compatibility_allows_manual_history_when_only_listing_is_forbidden() {
+  let server = FakeServer::new();
+  refresh_listing(&server);
+  let id = publish_record(&server, PublishExpectation::Append {}, "1").unwrap().snapshot_id;
+  {
+    let mut state = server.state.lock().unwrap();
+    state.children_status = Some(403);
+    state.requests.clear();
+  }
+  let scan = scan_compat(&server);
+  assert!(matches!(scan.kind, DirectoryScanKind::Unverified));
+  assert!(!scan.history_listed && !scan.can_pull && scan.publish_expectation.is_none());
+  assert!(server.state.lock().unwrap().saw_authenticated_directory_probe);
+  assert_eq!(
+    publish_record(&server, PublishExpectation::Append {}, "2").unwrap_err(),
+    DIRECTORY_CHANGED
+  );
+  let pulled = run(download_snapshot_with_source(
+    &server.url(),
+    "user".into(),
+    "secret".into(),
+    false,
+    true,
+    Some(id.clone()),
+    true,
+  ))
+  .unwrap();
+  assert_eq!(pulled.source.snapshot_id, id);
+  assert!(server.state.lock().unwrap().requests.iter().all(|(method, _)| method != "PUT"));
+}
+
+/// 401、目标目录本身不可访问和无效的 Depth 0 响应均不能作为只读授权。
+/// @since Beta v0.14.2
+#[test]
+fn compatibility_never_treats_failed_auth_or_invalid_directory_as_readable() {
+  for (children, root, error) in [
+    (401, 207, AUTH),
+    (403, 403, AUTH),
+    (403, 404, DIRECTORY_NOT_FOUND),
+    (403, 405, DIRECTORY_UNSUPPORTED),
+  ] {
+    let server = FakeServer::new();
+    refresh_listing(&server);
+    {
+      let mut state = server.state.lock().unwrap();
+      state.children_status = Some(children);
+      state.directory_status = Some(root);
+    }
+    let result =
+      run(scan_directory(&server.url(), "user".into(), "secret".into(), false, true, true));
+    assert_eq!(result.unwrap_err(), error);
+    let state = server.state.lock().unwrap();
+    assert_eq!(state.requests.len(), if children == 401 { 1 } else { 2 });
+    assert!(state.requests.iter().all(|(method, _)| method == "PROPFIND"));
   }
 }
 

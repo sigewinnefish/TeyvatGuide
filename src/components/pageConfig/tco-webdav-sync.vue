@@ -103,10 +103,10 @@
       <div v-else class="sync-operation-result" role="status">
         <p class="sync-result">
           <v-icon
-            :data-tone="publishedId ? (confirmationPending ? 'warning' : 'success') : 'error'"
+            :data-tone="publishedId ? (publishWarning ? 'warning' : 'success') : 'error'"
             :icon="
               publishedId
-                ? confirmationPending
+                ? publishWarning
                   ? 'mdi-cloud-alert-outline'
                   : 'mdi-check-circle-outline'
                 : 'mdi-alert-circle-outline'
@@ -114,7 +114,7 @@
             aria-hidden="true"
             size="20"
           />
-          {{ publishText }}
+          {{ historyNotice || publishText }}
         </p>
         <div v-if="publishedId" class="sync-snapshot">
           <span>快照 ID</span>
@@ -222,6 +222,7 @@
 <script lang="ts" setup>
 import TopOverlay from "@comp/app/top-overlay.vue";
 import { provideWebdavSync, useWebdavSync } from "@hooks/useWebdavSync.js";
+import { computed } from "vue";
 
 import TcoWebdavHistory from "./tco-webdav-history.vue";
 import TcoWebdavSyncConnection from "./tco-webdav-sync-connection.vue";
@@ -256,6 +257,7 @@ const {
   retainedConflictCount,
   conflictView,
   publishText,
+  publication,
   publishedId,
   confirmationPending,
   footerHint,
@@ -279,6 +281,18 @@ const {
   loadHistorySummaries,
   refreshRemoteDirectory,
 } = sync;
+
+// 目录可能只返回部分历史。保留可复制的 ID，不把列表缺项当成已删除。
+const historyNotice = computed<string>(() => {
+  const scan = directoryScan.value;
+  const published = publication.value;
+  if (!published?.historyOnly || !scan) return "";
+  if (!scan.historyListed) return "暂时无法核对历史列表，可尝试按 ID 拉取。";
+  return scan.historyIds.includes(published.snapshotId)
+    ? ""
+    : "历史列表中未找到这份快照，请刷新或按 ID 核对。";
+});
+const publishWarning = computed<boolean>(() => confirmationPending.value || !!historyNotice.value);
 </script>
 
 <style lang="scss" scoped>
