@@ -172,6 +172,7 @@ struct ServerState {
   omit_etag: bool,
   weak_etag: bool,
   weak_after_put: bool,
+  slow_current_reread: bool,
   change_weak_body: bool,
   damage_snapshot_write: bool,
   existing_manifest: bool,
@@ -313,6 +314,13 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<ServerState>>) {
         state.directory_body.clone().unwrap_or_else(|| b"private-response-user-secret".to_vec());
       (status, output, None)
     } else if method == "GET" {
+      if name == CURRENT_FILE
+        && state.slow_current_reread
+        && state.requests.iter().filter(|(m, p)| m == "GET" && p.ends_with(CURRENT_FILE)).count()
+          == 2
+      {
+        thread::sleep(Duration::from_millis(5100));
+      }
       if name == CURRENT_FILE && state.disconnect_current_get {
         return;
       }
@@ -2132,6 +2140,50 @@ fn compatibility_checks_standard_files_even_when_listing_is_stale() {
     assert!(state.requests.iter().all(|(method, _)| method != "PUT"));
     assert_eq!(state.objects[marker].bytes, b"occupied");
   }
+}
+
+/// 仅额外读取弱标签超时时，初始指针仍须通过快照和清单校验，不能用来上传。
+/// @since Beta v0.14.2
+#[test]
+fn standard_scan_keeps_validated_current_when_etag_reread_times_out() {
+  let server = FakeServer::new();
+  refresh_listing(&server);
+  let published = publish_record(&server, PublishExpectation::Empty, "1").unwrap();
+  refresh_listing(&server);
+  {
+    let mut state = server.state.lock().unwrap();
+    state.weak_etag = true;
+    state.slow_current_reread = true;
+  }
+  let result = scan(&server);
+  assert!(result.can_pull && result.history_verified && result.publish_expectation.is_none());
+  assert_eq!(result.snapshot_sha256, Some(published.sha256));
+  assert_eq!(result.history_ids, [published.snapshot_id]);
+  let state = server.state.lock().unwrap();
+  assert!(state.requests.iter().all(|(method, _)| method != "PUT"));
+  assert_eq!(
+    state.requests.iter().filter(|(m, p)| m == "GET" && p.ends_with(CURRENT_FILE)).count(),
+    2
+  );
+}
+
+/// 正式发布不能采用扫描的超时回退，导出前即应中止。
+/// @since Beta v0.14.2
+#[test]
+fn standard_publish_still_rejects_weak_etag_reread_timeout() {
+  let server = FakeServer::new();
+  refresh_listing(&server);
+  publish_record(&server, PublishExpectation::Empty, "1").unwrap();
+  refresh_listing(&server);
+  let expectation = scan(&server).publish_expectation.unwrap();
+  {
+    let mut state = server.state.lock().unwrap();
+    state.requests.clear();
+    state.weak_etag = true;
+    state.slow_current_reread = true;
+  }
+  assert_eq!(publish_record(&server, expectation, "2").unwrap_err(), TIMEOUT);
+  assert!(server.state.lock().unwrap().requests.iter().all(|(method, _)| method == "GET"));
 }
 
 /// 标准文件探测的异常响应不能视为 404，失败时不得发出 PUT。

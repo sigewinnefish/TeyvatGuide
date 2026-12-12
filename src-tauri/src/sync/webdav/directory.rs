@@ -157,7 +157,7 @@ pub(super) fn directory_listing_error_static(error: DirectoryListingError) -> &'
 /// @since Beta v0.14.2
 async fn scan_directory_inner(webdav: &Webdav) -> SyncResult<DirectoryScan> {
   let mut current_invalid = false;
-  let current = match webdav.get_for_publish(CURRENT_FILE).await {
+  let current = match webdav.get_for_scan(CURRENT_FILE).await {
     Ok(current) => current,
     Err(RESPONSE_TOO_LARGE) => {
       current_invalid = true;

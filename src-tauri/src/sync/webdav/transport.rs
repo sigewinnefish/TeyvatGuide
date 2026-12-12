@@ -254,6 +254,22 @@ impl Webdav {
   /// Apache 刚写完文件时可能短暂返回弱 ETag。仅重读相同内容，绝不重发 PUT。
   /// @since Beta v0.14.2
   pub(super) async fn get_for_publish(&self, filename: &str) -> SyncResult<Option<Resource>> {
+    self.get_metadata(filename, false).await
+  }
+
+  /// 扫描时只在额外重读超时后保留首次响应，仍需校验快照且不能用弱标签上传。
+  /// @since Beta v0.14.2
+  pub(super) async fn get_for_scan(&self, filename: &str) -> SyncResult<Option<Resource>> {
+    self.get_metadata(filename, true).await
+  }
+
+  /// 初次读取错误及重读时确认的内容变化必须返回给调用方。
+  /// @since Beta v0.14.2
+  async fn get_metadata(
+    &self,
+    filename: &str,
+    allow_weak_on_timeout: bool,
+  ) -> SyncResult<Option<Resource>> {
     let Some(first) = self.get(filename, MAX_METADATA_BYTES).await? else {
       return Ok(None);
     };
@@ -261,7 +277,7 @@ impl Webdav {
       return Ok(Some(first));
     }
     // 只限制额外请求耗时，不缩短正常 GET 的请求上限或延长外层操作期限。
-    timeout(Duration::from_secs(5), async {
+    let reread = timeout(Duration::from_secs(5), async {
       for delay in [300, 500, 800] {
         sleep(Duration::from_millis(delay)).await;
         let next = self.get(filename, MAX_METADATA_BYTES).await?.ok_or(UNSUPPORTED)?;
@@ -272,10 +288,15 @@ impl Webdav {
           return Ok(Some(next));
         }
       }
-      Ok(Some(first))
+      Ok(None)
     })
     .await
-    .map_err(|_| TIMEOUT)?
+    .unwrap_or(Err(TIMEOUT));
+    match reread {
+      Ok(None) => Ok(Some(first)),
+      Err(TIMEOUT) if allow_weak_on_timeout => Ok(Some(first)),
+      other => other,
+    }
   }
 
   /// 仅请求创建 UUID 对象；冲突时不重试，也不降级为无条件写入。
