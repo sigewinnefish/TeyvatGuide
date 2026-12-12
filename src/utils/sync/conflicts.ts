@@ -126,21 +126,6 @@ export function getConflictDecision(
 }
 
 /**
- * 获取某类冲突的批量基线。
- * @since Beta v0.14.2
- * @param stats - 拉取统计
- * @param table - 冲突表标识
- * @returns 批量基线，不支持批量采用时返回 undefined
- */
-function getBatchBaseline(
-  stats: TGApp.App.RecordSync.ImportStats,
-  table: TGApp.App.RecordSync.ConflictDisplayTable,
-): string | undefined {
-  if (table === "GachaRecords") return undefined;
-  return stats.conflictBaselines[table];
-}
-
-/**
  * 生成原始冲突明细的稳定键。
  * @since Beta v0.14.2
  * @param detail - 原始冲突明细
@@ -383,60 +368,40 @@ export function createConflictSelection(
     };
   }
 
-  const records = stats.conflictDetails.map((detail) => toDisplayRecord(detail, formatUid));
-  const groups = RecordSyncTables.flatMap((config) => {
-    const total = stats[config.statKey].conflicts;
-    if (total <= 0) return [];
-    return [
-      {
-        table: config.table,
-        title: config.title,
-        total,
-        adoptable: config.adoptable && getBatchBaseline(stats, config.table) !== undefined,
-      },
-    ];
-  });
-  const rows = RecordSyncTables.map((config) => ({
-    label: config.title,
-    ...stats[config.statKey],
-  }));
-  const adoptionOptions: Array<TGApp.App.RecordSync.AdoptionOption> = RecordSyncTables.flatMap(
-    (config) => {
-      const baseline = getBatchBaseline(stats, config.table);
-      const conflicts = stats[config.statKey].conflicts;
-      if (
-        !config.adoptable ||
-        config.table === "GachaRecords" ||
-        conflicts <= 0 ||
-        baseline === undefined
-      )
-        return [];
-      return [{ table: config.table, conflicts, baseline }];
-    },
-  );
+  const records: Array<TGApp.App.RecordSync.ConflictDisplayRecord> = [];
+  const selectedRecords: Array<TGApp.App.RecordSync.ConflictRecordRequest> = [];
+  for (const detail of stats.conflictDetails) {
+    const record = toDisplayRecord(detail, formatUid);
+    records.push(record);
+    if (detail.table === "GachaRecords" || detail.recordBaseline === null) continue;
+    const decision = draft.decisions[record.key];
+    if (decision === undefined || decision === getDefaultDecision(detail.table, draft)) continue;
+    selectedRecords.push({
+      table: detail.table,
+      uid: detail.uid,
+      id: detail.id,
+      recordBaseline: detail.recordBaseline,
+      decision,
+    });
+  }
+
+  const rows: TGApp.App.RecordSync.ConflictSelection["rows"] = [];
+  const groups: Array<TGApp.App.RecordSync.ConflictDisplayGroup> = [];
+  const adoptionOptions: Array<TGApp.App.RecordSync.AdoptionOption> = [];
+  for (const { table, statKey, title, adoptable } of RecordSyncTables) {
+    const counts = stats[statKey];
+    rows.push({ label: title, ...counts });
+    const total = counts.conflicts;
+    if (total <= 0) continue;
+    const baseline =
+      adoptable && table !== "GachaRecords" ? stats.conflictBaselines[table] : undefined;
+    groups.push({ table, title, total, adoptable: baseline !== undefined });
+    if (table !== "GachaRecords" && baseline !== undefined)
+      adoptionOptions.push({ table, conflicts: total, baseline });
+  }
   const selectedOptions = adoptionOptions.filter((option) =>
     draft.adoptedTypes.includes(option.table),
   );
-  const selectedRecords = stats.conflictDetails.flatMap((detail) => {
-    if (detail.table === "GachaRecords" || detail.recordBaseline === null) return [];
-    const key = getConflictKey(detail);
-    const displayRecord = records.find((record) => record.key === key);
-    const decision =
-      displayRecord === undefined
-        ? getDefaultDecision(detail.table, draft)
-        : getConflictDecision(displayRecord, draft);
-    const defaultDecision = getDefaultDecision(detail.table, draft);
-    if (decision === defaultDecision) return [];
-    return [
-      {
-        table: detail.table,
-        uid: detail.uid,
-        id: detail.id,
-        recordBaseline: detail.recordBaseline,
-        decision,
-      },
-    ];
-  });
   const selectedCount =
     selectedOptions.reduce((total, option) => total + option.conflicts, 0) +
     selectedRecords.reduce(

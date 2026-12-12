@@ -39,16 +39,6 @@ export type GameTextPart = {
 };
 
 /**
- * 将游戏颜色标记和换行解析为纯文本片段，不解析任意 HTML 或链接。
- * @since Beta v0.14.2
- * @param input - 待解析的游戏文本
- * @returns 可由 Vue 文本插值安全展示的片段
- */
-export function parseGameText(input: string): Array<GameTextPart> {
-  return parseGameTextTerms(input, () => false).flatMap((group) => group.parts);
-}
-
-/**
  * 游戏文本中连续展示的一组片段，可对应一个内置词条。
  * @since Beta v0.14.2
  */
