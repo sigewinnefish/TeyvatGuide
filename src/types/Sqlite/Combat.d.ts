@@ -28,11 +28,11 @@ declare namespace TGApp.Sqlite.Combat {
   };
 
   /**
-   * 本机剧诗助益；普通助益与辉彩祝福共用游戏内词条。
+   * 本机剧诗助益；旧普通助益可能缺少效果，辉彩祝福保留完整效果。
    * @since Beta v0.14.2
    */
   type Buff = Omit<TGApp.Game.Combat.Buff, "level_effect"> & {
-    level_effect: Array<
+    level_effect?: Array<
       TGApp.Game.Combat.BuffEffect & {
         links?: Record<string, { id: number; name: string; desc: string }>;
       }
@@ -66,7 +66,7 @@ declare namespace TGApp.Sqlite.Combat {
     enemies: Array<TGApp.Game.Combat.Enemy>;
     splendour_buff: {
       summary: TGApp.Game.Combat.SplendourBuffSummary;
-      buffs: Array<Buff>;
+      buffs: Array<Required<Buff>>;
     };
     is_tarot?: boolean;
     tarot_serial_no?: number;
@@ -79,7 +79,7 @@ declare namespace TGApp.Sqlite.Combat {
   type Detail = {
     rounds_data: Array<Round>;
     detail_stat: Stat;
-    lineup_link: string;
+    lineup_link?: string;
     backup_avatars: Array<TGApp.Game.Combat.Avatar>;
     fight_statisic: {
       total_use_time: number;

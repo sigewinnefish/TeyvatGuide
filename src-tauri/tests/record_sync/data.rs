@@ -816,6 +816,46 @@ fn adoption_stale_hidden_conflict_rolls_back_earlier_updates() {
   });
 }
 
+/// 同批采用旧详情与带外链的详情，各自保留原有链接状态，远端空串只用于同步。
+/// @since Beta v0.14.2
+#[test]
+fn adoption_preserves_absent_and_existing_local_lineups() {
+  tauri::async_runtime::block_on(async {
+    let db = pool().await;
+    let uid = "123456789";
+    let link = "https://example.invalid/LOCAL_LINK_SENTINEL?quote='";
+    let mut remote = Vec::new();
+    for id in [1, 2] {
+      let mut row = combat(uid, id);
+      let mut detail = parse_nested(&row["detail"]).unwrap();
+      if id == 1 {
+        detail.as_object_mut().unwrap().remove("lineup_link");
+      } else {
+        detail["lineup_link"] = json!(link);
+      }
+      row["detail"] = json!(detail.to_string());
+      seed_legacy_local(&db, &TABLES[2], &row).await;
+      let mut incoming = combat(uid, id);
+      incoming["hasDetailData"] = json!(0);
+      remote.push(incoming);
+    }
+    let incoming = snapshot(vec![], vec![], remote, vec![]);
+    let rows = validate_snapshot(&incoming).unwrap();
+    let preview = import_into_pool(&db, &rows).await.unwrap();
+    assert_eq!(preview.role_combat.conflicts, 2);
+    let adopted = adopt_from_pool(&db, &incoming, &preview.conflict_baselines).await.unwrap();
+    assert_eq!(adopted.role_combat.adopted, 2);
+    let stored: Vec<String> = sqlx::query_scalar("SELECT detail FROM main.RoleCombat ORDER BY id")
+      .fetch_all(&db)
+      .await
+      .unwrap();
+    assert!(serde_json::from_str::<Value>(&stored[0]).unwrap().get("lineup_link").is_none());
+    assert_eq!(serde_json::from_str::<Value>(&stored[1]).unwrap()["lineup_link"], link);
+    assert_eq!(import_into_pool(&db, &rows).await.unwrap().role_combat.identical, 2);
+    assert!(!export_from_pool(&db).await.unwrap().contains("LOCAL_LINK_SENTINEL"));
+  });
+}
+
 /// 本机剧诗详情不可读取或链接键不可安全保留时拒绝采用，并回滚前表更新。
 /// @since Beta v0.14.2
 #[test]
@@ -2884,6 +2924,7 @@ fn snapshot_v3_preserves_each_missing_combat_field() {
       ("detail", "/fight_statisic/shortest_avatar_list/0", "avatar_icon"),
       ("detail", "/rounds_data/0/choice_cards/0", "desc"),
       ("detail", "/rounds_data/0/choice_cards/0", "is_enhanced"),
+      ("detail", "/rounds_data/0/buffs/0", "level_effect"),
     ] {
       let mut row = combat("123456789", 1);
       let mut info = parse_nested(&row[column]).unwrap();
@@ -3032,6 +3073,11 @@ fn snapshot_v3_still_rejects_invalid_nested_fields() {
     (2, "detail", "/rounds_data/0/choice_cards/0", "desc", Some(Value::Null)),
     (2, "detail", "/rounds_data/0/choice_cards/0", "is_enhanced", Some(json!(1))),
     (2, "detail", "/rounds_data/0/choice_cards/0", "extra", Some(json!(1))),
+    (2, "detail", "/rounds_data/0/buffs/0", "level_effect", Some(Value::Null)),
+    (2, "detail", "/rounds_data/0/buffs/0", "level_effect", Some(json!([{}]))),
+    (2, "detail", "/rounds_data/0/buffs/0/level_effect/0", "desc", Some(json!("<img src=x>"))),
+    (2, "detail", "/rounds_data/0/splendour_buff/buffs/0", "level_effect", None),
+    (2, "detail", "/rounds_data/0/splendour_buff/buffs/0", "level_effect", Some(Value::Null)),
     (2, "detail", "", "lineup_link", Some(json!("https://example.invalid/lineup"))),
     (3, "single", "/best", "second", Some(json!(1_000_000.5))),
     (3, "single", "/best", "difficulty", Some(json!(5.5))),

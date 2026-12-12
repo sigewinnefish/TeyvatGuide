@@ -2,12 +2,15 @@
 //! @since Beta v0.14.2
 
 use super::TableKind;
+use super::combat::combat_detail;
 use super::conflict::{
   business_differences, conflict_baseline, conflict_detail, conflict_record_baseline,
   conflict_row_hash,
 };
 use super::decode::parse_nested;
-use super::normalize::wish_missing_text;
+use super::normalize::{
+  normalize_combat_detail, replace_unsupported_export_images, wish_missing_text,
+};
 use super::schema::{
   SchemaProjection, SchemaUse, check_projection_rows, check_schema, decode_row, selection,
 };
@@ -91,19 +94,37 @@ pub(super) async fn insert_record(
   Ok(())
 }
 
-/// 只把可安全读取的本机阵容外链放回完整远端详情；不合并本机其他详情字段。
+/// 采用完整远端详情时保留本机外链或其缺省状态，不合并本机其他详情字段。
 /// @since Beta v0.14.2
 fn adopted_combat_detail(
   existing: &Map<String, Value>,
   incoming: &Map<String, Value>,
 ) -> Result<String, String> {
-  let local = parse_nested(&existing["detail"]).ok_or(UNSUPPORTED_LINEUP)?;
-  let link = local.get("lineup_link").and_then(Value::as_str).ok_or(UNSUPPORTED_LINEUP)?;
-  if link.is_empty() {
-    return Ok(incoming["detail"].as_str().ok_or(INVALID)?.to_owned());
-  }
+  let mut local = parse_nested(&existing["detail"]).ok_or(UNSUPPORTED_LINEUP)?;
+  let fields = local.as_object_mut().ok_or(UNSUPPORTED_LINEUP)?;
+  let link = match fields.remove("lineup_link") {
+    Some(Value::String(link)) if link.is_empty() => {
+      return Ok(incoming["detail"].as_str().ok_or(INVALID)?.to_owned());
+    }
+    Some(Value::String(link)) => Some(link),
+    Some(_) => return Err(UNSUPPORTED_LINEUP.into()),
+    None => {
+      // 只有按导出规则可读的旧详情才可视为无链接，损坏对象仍须回滚。
+      normalize_combat_detail(fields);
+      replace_unsupported_export_images(&mut local);
+      if !combat_detail(&local) {
+        return Err(UNSUPPORTED_LINEUP.into());
+      }
+      None
+    }
+  };
   let mut detail = parse_nested(&incoming["detail"]).ok_or(INVALID)?;
-  detail.as_object_mut().ok_or(INVALID)?.insert("lineup_link".into(), Value::String(link.into()));
+  let fields = detail.as_object_mut().ok_or(INVALID)?;
+  if let Some(link) = link {
+    fields.insert("lineup_link".into(), Value::String(link));
+  } else {
+    fields.remove("lineup_link");
+  }
   let encoded = serde_json::to_string(&detail).map_err(|_| INVALID.to_string())?;
   if encoded.len() > MAX_FIELD_BYTES {
     return Err(LIMIT.into());

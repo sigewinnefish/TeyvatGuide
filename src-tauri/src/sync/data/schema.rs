@@ -109,17 +109,21 @@ pub(super) async fn check_schema(
   if !missing.is_empty() && !legacy_abyss {
     return Err(schema_problem(table, missing.first().copied(), "缺少受支持的字段"));
   }
+  // 只读导出不会触发写入副作用；补缺和采用仍需排除触发器及外键。
+  if matches!(usage, SchemaUse::Export) {
+    return Ok(SchemaProjection { missing, required });
+  }
   let triggers: i64 = sqlx::query_scalar("SELECT (SELECT count(*) FROM main.sqlite_master WHERE type = 'trigger' AND tbl_name = $1 COLLATE NOCASE) + (SELECT count(*) FROM temp.sqlite_master WHERE type = 'trigger' AND tbl_name = $1 COLLATE NOCASE)")
     .bind(table.name).fetch_one(&mut **tx).await.map_err(|_| SCHEMA.to_string())?;
   if triggers != 0 {
     return Err(schema_problem(table, None, "存在不受支持的触发器"));
   }
   let fk = format!("PRAGMA main.foreign_key_list(\"{}\")", table.name);
-  if !sqlx::query(sqlx::AssertSqlSafe(fk))
-    .fetch_all(&mut **tx)
+  if sqlx::query(sqlx::AssertSqlSafe(fk))
+    .fetch_optional(&mut **tx)
     .await
     .map_err(|_| SCHEMA.to_string())?
-    .is_empty()
+    .is_some()
   {
     return Err(schema_problem(table, None, "存在不受支持的外键约束"));
   }

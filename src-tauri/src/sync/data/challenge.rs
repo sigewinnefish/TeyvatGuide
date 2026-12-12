@@ -27,7 +27,7 @@ pub(super) enum ChallengeRule {
   Integer(i64),
   ElapsedSeconds,
   Text,
-  MonsterTagType,
+  LegacyNumericText,
   Image,
   Boolean,
   Object(ChallengeObject),
@@ -122,7 +122,7 @@ impl ChallengeObject {
   /// @since Beta v0.14.2
   fn fields(self) -> &'static [(&'static str, ChallengeRule)] {
     use ChallengeRule::{
-      Boolean, ElapsedSeconds, Image, Integer, Object, Objects, OptionalNullableObject, Text, Texts,
+      Boolean, ElapsedSeconds, Image, Integer, LegacyNumericText, Object, Objects, OptionalNullableObject, Text, Texts,
     };
     match self {
       Self::Mode => &[
@@ -150,7 +150,7 @@ impl ChallengeObject {
       Self::Avatar => &[
         ("avatar_id", Integer(1_000_000_000)),
         ("side_icon", Image),
-        ("dps", Text),
+        ("dps", LegacyNumericText),
         ("type", Integer(2)),
       ],
       Self::Monster => &[
@@ -161,7 +161,7 @@ impl ChallengeObject {
         ("tags", Objects(Self::Tag)),
         ("monster_id", Integer(1_000_000_000)),
       ],
-      Self::Tag => &[("type", ChallengeRule::MonsterTagType), ("desc", Text)],
+      Self::Tag => &[("type", LegacyNumericText), ("desc", Text)],
       Self::Bling => &[
         ("avatar_id", Integer(1_000_000_000)),
         ("name", Text),
@@ -232,10 +232,9 @@ impl ChallengeRule {
         }
         changed
       }),
-      Self::MonsterTagType => {
+      Self::LegacyNumericText => {
         let Value::Number(number) = value else { return false };
-        // 界面把类型插入 `buff-${type}`：1 和 1.0 都是 buff-1，-0.0 是 buff-0。
-        // 安全范围内的整数用整数文本；其他数字直接序列化，不取整或经浮点改写大整数。
+        // 旧 DPS 和怪物标签按客户端语义把 1.0、-0.0 写成 1、0，其他数字按原精度序列化。
         let text = match number.as_f64() {
           Some(n) if n.fract() == 0.0 && n.abs() <= MAX_SAFE_INTEGER as f64 => {
             (n as i64).to_string()
@@ -273,8 +272,8 @@ impl ChallengeRule {
     let reason = match self {
       Self::Integer(max) if !number(value, max) => Reason::Integer(max),
       Self::ElapsedSeconds if challenge_elapsed_seconds(value).is_none() => Reason::ElapsedSeconds,
-      Self::Text | Self::MonsterTagType | Self::Image if !value.is_string() => Reason::String,
-      Self::Text | Self::MonsterTagType if !safe_text(value) => Reason::TextPolicy,
+      Self::Text | Self::LegacyNumericText | Self::Image if !value.is_string() => Reason::String,
+      Self::Text | Self::LegacyNumericText if !safe_text(value) => Reason::TextPolicy,
       Self::Image if !safe_image(value) => Reason::ImagePolicy,
       Self::Boolean if !value.is_boolean() => Reason::Boolean,
       Self::OptionalNullableObject(_) if value.is_null() => return Ok(()),

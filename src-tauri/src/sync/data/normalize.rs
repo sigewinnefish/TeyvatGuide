@@ -41,15 +41,9 @@ pub(super) fn normalize_export_record(
       changed |= normalize_abyss_optional_details(&mut value);
     } else if table.kind == TableKind::RoleCombat && column == "detail" {
       let detail = value.as_object_mut().ok_or_else(invalid_column)?;
-      // 阵容外链不属于可同步的战绩；字段缺失、为空或类型变化时同样不传原值。
-      if detail.get("lineup_link").and_then(Value::as_str) != Some("") {
-        detail.insert("lineup_link".into(), Value::String(String::new()));
-        changed = true;
-      }
-      changed |= fill_missing_combat_avatar_images(detail.get_mut("backup_avatars"));
-      changed |= normalize_legacy_combat_rounds(detail);
+      changed |= normalize_combat_detail(detail);
     } else if table.kind == TableKind::HardChallenge && matches!(column, "single" | "mp") {
-      let Some(challenge) = value.as_object_mut() else {
+      if !value.is_object() {
         return Err(
           RecordIssue::Challenge {
             field: column,
@@ -57,8 +51,7 @@ pub(super) fn normalize_export_record(
           }
           .message(table),
         );
-      };
-      changed |= normalize_legacy_challenge_dps(challenge);
+      }
       changed |= ChallengeObject::Mode.project(&mut value);
     } else if table.kind == TableKind::HardChallenge && column == "blings" {
       changed |= ChallengeRule::Objects(ChallengeObject::Bling).project(&mut value);
@@ -123,7 +116,7 @@ fn normalize_abyss_optional_details(value: &mut Value) -> bool {
             battle.remove("monsters");
             changed = true;
           } else {
-            changed |= fill_missing_monster_icons(battle.get_mut("monsters"));
+            changed |= fill_missing_images(battle.get_mut("monsters"), "icon");
           }
         }
       }
@@ -132,31 +125,29 @@ fn normalize_abyss_optional_details(value: &mut Value) -> bool {
   changed
 }
 
-/// 仅补已知历史怪物列表中缺失的图标键；不补造条目、不改现有图片。
+/// 仅在导出副本中为历史怪物或剧诗角色补缺省图片，不补造条目、不改现有图片。
 /// @since Beta v0.14.2
-fn fill_missing_monster_icons(value: Option<&mut Value>) -> bool {
-  let Some(monsters) = value.and_then(Value::as_array_mut) else { return false };
+fn fill_missing_images(value: Option<&mut Value>, key: &str) -> bool {
+  let Some(items) = value.and_then(Value::as_array_mut) else { return false };
   let mut changed = false;
-  for monster in monsters.iter_mut().filter_map(Value::as_object_mut) {
-    if !monster.contains_key("icon") {
-      monster.insert("icon".into(), Value::String(IMAGE_PLACEHOLDER.into()));
+  for item in items.iter_mut().filter_map(Value::as_object_mut) {
+    if !item.contains_key(key) {
+      item.insert(key.into(), Value::String(IMAGE_PLACEHOLDER.into()));
       changed = true;
     }
   }
   changed
 }
 
-/// 胡桃允许角色不带图标；仅为本机同步副本中的角色补缺省图片字段。
+/// 本机剧诗详情按相同规则投影，阵容外链只在同步副本中用空串占位。
 /// @since Beta v0.14.2
-fn fill_missing_combat_avatar_images(value: Option<&mut Value>) -> bool {
-  let Some(avatars) = value.and_then(Value::as_array_mut) else { return false };
-  let mut changed = false;
-  for avatar in avatars.iter_mut().filter_map(Value::as_object_mut) {
-    if !avatar.contains_key("image") {
-      avatar.insert("image".into(), Value::String(IMAGE_PLACEHOLDER.into()));
-      changed = true;
-    }
+pub(super) fn normalize_combat_detail(detail: &mut Map<String, Value>) -> bool {
+  let mut changed = detail.get("lineup_link").and_then(Value::as_str) != Some("");
+  if changed {
+    detail.insert("lineup_link".into(), Value::String(String::new()));
   }
+  changed |= fill_missing_images(detail.get_mut("backup_avatars"), "image");
+  changed |= normalize_legacy_combat_rounds(detail);
   changed
 }
 
@@ -174,37 +165,15 @@ fn normalize_legacy_combat_rounds(detail: &mut Map<String, Value>) -> bool {
       round.insert("finish_time".into(), Value::String(timestamp.to_string()));
       changed = true;
     }
-    changed |= fill_missing_monster_icons(round.get_mut("enemies"));
-    changed |= fill_missing_combat_avatar_images(round.get_mut("avatars"));
-  }
-  changed
-}
-
-/// 旧危战队伍摘要可能用 JSON 数字存储 DPS，转为文本表示供同步接收。
-/// 不猜测缺失值、不改动其他路径，也不将布尔值或对象视为成绩。
-/// @since Beta v0.14.2
-fn normalize_legacy_challenge_dps(challenge: &mut Map<String, Value>) -> bool {
-  let Some(battles) = challenge.get_mut("challenge").and_then(Value::as_array_mut) else {
-    return false;
-  };
-  let mut changed = false;
-  for battle in battles {
-    let Some(avatars) = battle.get_mut("best_avatar").and_then(Value::as_array_mut) else {
-      continue;
-    };
-    for avatar in avatars {
-      if let Some(dps @ Value::Number(_)) = avatar.get_mut("dps") {
-        *dps = Value::String(dps.to_string());
-        changed = true;
-      }
-    }
+    changed |= fill_missing_images(round.get_mut("enemies"), "icon");
+    changed |= fill_missing_images(round.get_mut("avatars"), "image");
   }
   changed
 }
 
 /// 仅处理已选战绩 JSON 列中已知的图片键，未受信任的图片不进入快照。
 /// @since Beta v0.14.2
-fn replace_unsupported_export_images(value: &mut Value) -> bool {
+pub(super) fn replace_unsupported_export_images(value: &mut Value) -> bool {
   match value {
     Value::Array(items) => {
       let mut changed = false;

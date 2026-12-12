@@ -159,16 +159,16 @@ fn combat_display_text(value: &Value) -> bool {
   marked_game_text(value, true)
 }
 
-/// 验证剧诗增益。
+/// 仅普通增益允许省略旧记录中的效果列表；已给出的效果都要逐项验证。
 /// @since Beta v0.14.2
-fn combat_buff(value: &Value) -> bool {
-  let Some(o) = object(value, &["name", "icon", "level", "level_effect"], &[]) else {
+fn combat_buff(value: &Value, require_effects: bool) -> bool {
+  let Some(o) = object(value, &["name", "icon", "level"], &["level_effect"]) else {
     return false;
   };
   safe_text(&o["name"])
     && safe_image(&o["icon"])
     && number(&o["level"], 1_000)
-    && array(&o["level_effect"], combat_effect)
+    && o.get("level_effect").map_or(!require_effects, |effects| array(effects, combat_effect))
 }
 
 /// 验证剧诗总体增益。
@@ -182,7 +182,7 @@ fn combat_splendour(value: &Value) -> bool {
   };
   number(&summary["total_level"], 1_000)
     && combat_display_text(&summary["desc"])
-    && array(&o["buffs"], combat_buff)
+    && array(&o["buffs"], |buff| combat_buff(buff, true))
 }
 
 /// 验证剧诗敌人。
@@ -250,7 +250,7 @@ fn combat_round_for_difficulty(value: &Value, difficulty: Option<i64>) -> bool {
     .map_or_else(|| combat_finish_timestamp_utc(&o["finish_time"]).is_some(), game_date);
   array(&o["avatars"], combat_avatar)
     && array(&o["choice_cards"], combat_card)
-    && array(&o["buffs"], combat_buff)
+    && array(&o["buffs"], |buff| combat_buff(buff, false))
     && o["is_get_medal"].is_boolean()
     && number(&o["round_id"], 1_000)
     && digits(&o["finish_time"], 15)
