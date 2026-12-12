@@ -3,13 +3,14 @@
 
 use super::super::data::validate_snapshot_for_directory;
 use super::initial::PROBE_FILE;
-use super::listing::recognized_history_ids;
+use super::listing::{DirectoryEntry, DirectoryListing, recognized_history_ids};
 use super::snapshot::{parse_metadata, verified_snapshot, verify_history_manifest};
 use super::transport::{Webdav, create_webdav, unique_filename_id};
 use super::{
-  AUTH, CURRENT_FILE, CURRENT_INVALID_MESSAGE, CURRENT_READY, DIRECTORY_UNSUPPORTED, DirectoryScan,
-  DirectoryScanKind, INTEGRITY, INVALID_METADATA, OPERATION_TIMEOUT, PublishExpectation,
-  RESPONSE_TOO_LARGE, SyncResult, TIMEOUT, VERSION_UNSUPPORTED,
+  AUTH, CURRENT_FILE, CURRENT_INVALID_MESSAGE, CURRENT_READY, DIRECTORY_CHANGED,
+  DIRECTORY_UNSUPPORTED, DirectoryScan, DirectoryScanKind, INTEGRITY, INVALID_METADATA,
+  OPERATION_TIMEOUT, PublishExpectation, RESPONSE_TOO_LARGE, SyncResult, TIMEOUT,
+  VERSION_UNSUPPORTED,
 };
 use tokio::time::timeout;
 
@@ -50,13 +51,19 @@ pub(crate) async fn list_directories(
   password: String,
   use_proxy: bool,
   unsafe_http: bool,
+  compatibility_mode: bool,
 ) -> Result<Vec<String>, String> {
   let webdav =
     create_webdav(address, username, password, use_proxy, unsafe_http).map_err(str::to_owned)?;
   let listing = timeout(OPERATION_TIMEOUT, webdav.list_depth_one())
     .await
     .map_err(|_| TIMEOUT.to_owned())?
-    .map_err(directory_listing_error)?;
+    .map_err(|error| match error {
+      DirectoryListingError::ChildrenForbidden if compatibility_mode => {
+        "WEBDAV_LIST_FORBIDDEN：无法浏览子目录。可手动填写路径并确认，再按快照 ID 拉取。"
+      }
+      other => directory_listing_error_static(other),
+    })?;
   Ok(listing.directories)
 }
 
@@ -84,44 +91,71 @@ pub(crate) async fn scan_directory(
   .map_err(str::to_owned)
 }
 
-/// 只允许向独立空目录或仅含受控历史文件的目录追加。中断遗留的数据文件不复用。
+/// 枚举受限时只确认目录本身可读，不将未知内容视为空目录。
 /// @since Beta v0.14.2
-pub(super) async fn scan_history_directory(webdav: &Webdav) -> SyncResult<DirectoryScan> {
-  let listing = match webdav.list_depth_one().await {
-    Ok(listing) => Some(listing),
+async fn history_listing(webdav: &Webdav) -> SyncResult<Option<DirectoryListing>> {
+  match webdav.list_depth_one().await {
+    Ok(listing) => Ok(Some(listing)),
     Err(DirectoryListingError::ChildrenForbidden) => {
       // 第一步验证的地址可能是父目录。必须重新确认所选目录本身可读。
       webdav.list_depth(false).await.map_err(directory_listing_error_static)?;
-      None
+      Ok(None)
     }
-    Err(DirectoryListingError::Unsupported | DirectoryListingError::Invalid) => None,
-    Err(DirectoryListingError::Fixed(error)) => return Err(error),
-  };
+    Err(DirectoryListingError::Unsupported | DirectoryListingError::Invalid) => Ok(None),
+    Err(DirectoryListingError::Fixed(error)) => Err(error),
+  }
+}
+
+/// 只允许向空目录或仅含受控历史文件的目录追加，独立核对列表可能遗漏的标准文件。
+/// @since Beta v0.14.2
+async fn can_append(webdav: &Webdav, entries: &[DirectoryEntry]) -> SyncResult<bool> {
+  Ok(
+    entries.iter().all(|entry| {
+      !entry.collection && entry.selectable && unique_filename_id(&entry.name).is_some()
+    }) && !webdav.file_exists(CURRENT_FILE).await?
+      && !webdav.file_exists(PROBE_FILE).await?,
+  )
+}
+
+/// 发布时在导出前和写入前复检，任一标准文件探测失败都必须中止上传。
+/// @since Beta v0.14.2
+pub(super) async fn check_append_directory(webdav: &Webdav) -> SyncResult<()> {
+  let listing = history_listing(webdav).await?.ok_or(DIRECTORY_CHANGED)?;
+  if !can_append(webdav, &listing.entries).await? {
+    return Err(DIRECTORY_CHANGED);
+  }
+  Ok(())
+}
+
+/// 扫描时标准文件的权限只影响追加，不能阻断独立历史的选择与拉取。
+/// @since Beta v0.14.2
+async fn scan_history_directory(webdav: &Webdav) -> SyncResult<DirectoryScan> {
+  let listing = history_listing(webdav).await?;
   let entries = listing.as_ref().map(|list| list.entries.as_slice());
   let (kind, publish_expectation, message) = match entries {
     None => {
       (DirectoryScanKind::Unverified, None, "无法完整列出目录。可按快照 ID 拉取，暂不能上传。")
     }
-    Some(items)
-      if items.iter().any(|item| {
-        item.collection || !item.selectable || unique_filename_id(&item.name).is_none()
-      }) || webdav.file_exists(CURRENT_FILE).await?
-        || webdav.file_exists(PROBE_FILE).await? =>
-    {
-      (
+    Some(items) => match can_append(webdav, items).await {
+      Err(_) => (
+        DirectoryScanKind::Unverified,
+        None,
+        "无法确认目录是否可追加。仍可选择历史快照或按 ID 拉取。",
+      ),
+      Ok(false) => (
         DirectoryScanKind::Foreign,
         None,
         "目录包含标准同步文件或其他内容。请为兼容模式选择独立空目录。",
-      )
-    }
-    Some([]) => {
-      (DirectoryScanKind::Empty, Some(PublishExpectation::Append {}), "可以上传第一份历史快照。")
-    }
-    Some(_) => (
-      DirectoryScanKind::History,
-      Some(PublishExpectation::Append {}),
-      "每次上传都会新增一份历史快照。",
-    ),
+      ),
+      Ok(true) if items.is_empty() => {
+        (DirectoryScanKind::Empty, Some(PublishExpectation::Append {}), "可以上传第一份历史快照。")
+      }
+      Ok(true) => (
+        DirectoryScanKind::History,
+        Some(PublishExpectation::Append {}),
+        "每次上传都会新增一份历史快照。",
+      ),
+    },
   };
   Ok(DirectoryScan {
     kind,
@@ -134,12 +168,6 @@ pub(super) async fn scan_history_directory(webdav: &Webdav) -> SyncResult<Direct
     can_pull: false,
     message: message.to_owned(),
   })
-}
-
-/// 把目录列表内部状态转换成直接列表命令的脱敏错误。
-/// @since Beta v0.14.2
-fn directory_listing_error(error: DirectoryListingError) -> String {
-  directory_listing_error_static(error).to_owned()
 }
 
 /// 目录列表错误的固定字符串映射。

@@ -77,7 +77,11 @@
           </div>
         </template>
         <template #feedback>
-          <p v-if="!directoryScan?.historyListed" class="sync-result" role="status">
+          <p
+            v-if="!directoryScan?.historyListed && !historyNotice"
+            class="sync-result"
+            role="status"
+          >
             无法列出完整历史，可输入快照 ID 拉取。
           </p>
           <p v-if="pullError" class="sync-result" role="status">{{ pullError }}</p>
@@ -92,7 +96,9 @@
 
     <template
       v-if="
-        step < 3 || (resultView && conflictView) || (publishText && !historyView && !resultView)
+        step < 3 ||
+        (resultView && conflictView) ||
+        (publishText && !resultView && (!historyView || historyNotice))
       "
       #footerStart
     >

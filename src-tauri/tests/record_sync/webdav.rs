@@ -2142,6 +2142,35 @@ fn compatibility_checks_standard_files_even_when_listing_is_stale() {
   }
 }
 
+/// 标准文件读取受限不能阻断已列出的独立历史。每个标记的失败都必须关闭追加。
+/// @since Beta v0.14.2
+#[test]
+fn compatibility_keeps_history_readable_when_marker_checks_fail() {
+  let server = FakeServer::new();
+  refresh_listing(&server);
+  let published = publish_record(&server, PublishExpectation::Append {}, "1").unwrap();
+  refresh_listing(&server);
+  for marker in [CURRENT_FILE, initial::PROBE_FILE] {
+    server.state.lock().unwrap().get_status_override = Some((marker.into(), 403));
+    let scan = scan_compat(&server);
+    assert!(scan.history_listed && !scan.can_pull && scan.publish_expectation.is_none());
+    assert_eq!(scan.history_ids, [published.snapshot_id.clone()]);
+    let pulled = run(download_snapshot_with_source(
+      &server.url(),
+      "user".into(),
+      "secret".into(),
+      false,
+      true,
+      Some(published.snapshot_id.clone()),
+      true,
+    ))
+    .unwrap();
+    assert!(pulled.source.matches(&published.snapshot_id, &published.sha256));
+    assert_eq!(publish_record(&server, PublishExpectation::Append {}, "2").unwrap_err(), AUTH);
+  }
+  assert!(server.state.lock().unwrap().requests.iter().all(|(method, _)| method != "PUT"));
+}
+
 /// 仅额外读取弱标签超时时，初始指针仍须通过快照和清单校验，不能用来上传。
 /// @since Beta v0.14.2
 #[test]
@@ -2184,6 +2213,21 @@ fn standard_publish_still_rejects_weak_etag_reread_timeout() {
   }
   assert_eq!(publish_record(&server, expectation, "2").unwrap_err(), TIMEOUT);
   assert!(server.state.lock().unwrap().requests.iter().all(|(method, _)| method == "GET"));
+}
+
+/// 兼容模式只对无权枚举子项的用户提示手动输入，不能把 401 解释为可以继续。
+/// @since Beta v0.14.2
+#[test]
+fn compatibility_browse_distinguishes_forbidden_listing_from_authentication() {
+  let server = FakeServer::new();
+  let browse = |status, compatibility| {
+    server.state.lock().unwrap().children_status = Some(status);
+    run(list_directories(&server.url(), "user".into(), "secret".into(), false, true, compatibility))
+      .unwrap_err()
+  };
+  assert!(browse(403, true).starts_with("WEBDAV_LIST_FORBIDDEN："));
+  assert_eq!(browse(401, true), AUTH);
+  assert_eq!(browse(403, false), AUTH);
 }
 
 /// 标准文件探测的异常响应不能视为 404，失败时不得发出 PUT。

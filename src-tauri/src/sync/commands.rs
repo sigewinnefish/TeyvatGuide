@@ -378,6 +378,7 @@ async fn list_directories<R: Runtime>(
     password,
     connection.use_proxy,
     connection.unsafe_http,
+    connection.compatibility_mode,
   )
   .await?;
   Ok(DirectoryChildren { directories })

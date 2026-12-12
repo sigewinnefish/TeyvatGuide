@@ -2,7 +2,7 @@
 //! @since Beta v0.14.2
 
 use super::super::data::{BusinessFingerprint, PreparedSnapshot, validate_snapshot_fingerprint};
-use super::directory::{directory_listing_error_static, scan_history_directory};
+use super::directory::{check_append_directory, directory_listing_error_static};
 use super::initial::{initial_expectation, probe_conditions};
 use super::snapshot::{
   digest, manifest_filename, parse_metadata, parse_snapshot_id, snapshot_filename,
@@ -225,17 +225,6 @@ pub(crate) async fn upload_snapshot(
     async { load_snapshot.await.map(SnapshotPayload::Plain) },
   )
   .await
-}
-
-/// 在导出前和写入前重新核对兼容目录，不能从前端传入的选项推断目录安全。
-/// @since Beta v0.14.2
-async fn check_append_directory(webdav: &Webdav) -> SyncResult<()> {
-  if scan_history_directory(webdav).await?.publish_expectation
-    != Some(PublishExpectation::Append {})
-  {
-    return Err(DIRECTORY_CHANGED);
-  }
-  Ok(())
 }
 
 /// 生产发布入口同时保留本机业务指纹，用于确认 current 未变化时跳过上传。
