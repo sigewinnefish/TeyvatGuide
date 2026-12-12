@@ -8,10 +8,8 @@ use super::*;
 #[test]
 fn identity_metadata_roundtrips_full_limits_and_rejects_malformed_values() {
   let prefix = "https://example.test/";
-  let identity = CredentialIdentity {
-    address: format!("{prefix}{}", "a".repeat(4096 - prefix.len())),
-    username: "账".repeat(341) + "a",
-  };
+  let address = format!("{prefix}{}", "a".repeat(4096 - prefix.len()));
+  let identity = CredentialIdentity::new(address, "账".repeat(341) + "a", false).unwrap();
   let bytes = encode_identity(&identity);
   assert_eq!(bytes.len(), MAX_IDENTITY_BYTES);
   assert_eq!(decode_identity(&bytes).unwrap(), identity);
@@ -24,6 +22,87 @@ fn identity_metadata_roundtrips_full_limits_and_rejects_malformed_values() {
     assert!(decode_identity(invalid).is_err());
   }
   assert!(decode_identity(&vec![0; MAX_IDENTITY_BYTES + 1]).is_err());
+}
+
+/// 目录授权比较实际请求的路径段，原始地址与账号仍是唯一对外字段。
+/// @since Beta v0.14.2
+#[test]
+fn credential_scope_matches_serialized_segments_and_account() {
+  let root = CredentialIdentity::new(
+    String::from("https://EXAMPLE.test:443/dav/目录/"),
+    String::from("user"),
+    false,
+  )
+  .unwrap();
+  assert_eq!(
+    serde_json::to_value(&root).unwrap(),
+    serde_json::json!({"address": "https://EXAMPLE.test:443/dav/目录/", "username": "user"})
+  );
+  for address in [
+    "https://example.test/dav/目录",
+    "https://example.test/dav/%E7%9B%AE%E5%BD%95/nested/",
+    "https://example.test/dav/目录/one/two",
+  ] {
+    assert!(root.permits(&CredentialTarget::new(address, "user", false).unwrap()), "{address}");
+  }
+  for address in [
+    "https://example.test/dav/",
+    "https://example.test/dav/目录2/",
+    "https://example.test/%64av/目录/",
+    "https://example.test/dav/目录//nested",
+    "https://example.test:444/dav/目录",
+    "https://other.test/dav/目录",
+    "http://example.test/dav/目录",
+  ] {
+    assert!(!root.permits(&CredentialTarget::new(address, "user", true).unwrap()), "{address}");
+  }
+  assert!(!root.permits(&CredentialTarget::new(&root.address, "other", false).unwrap()));
+}
+
+/// 原始根目录可授权子目录，空段和反斜杠的旧地址只能原样匹配。
+/// @since Beta v0.14.2
+#[test]
+fn credential_scope_preserves_raw_path_boundaries() {
+  let child = CredentialTarget::new("https://example.test/dav/child", "user", false).unwrap();
+  for address in ["https://example.test", "https://example.test/"] {
+    assert!(CredentialTarget::new(address, "user", false).unwrap().permits(&child));
+  }
+  for address in ["https://example.test/dav//", r"https://example.test\dav"] {
+    let root = CredentialTarget::new(address, "user", false).unwrap();
+    assert!(root.permits(&root));
+    assert!(!root.permits(&child));
+    assert!(!CredentialTarget::new("https://example.test/", "user", false).unwrap().permits(&root));
+  }
+  let ambiguous = CredentialTarget::new("https:///example.test", "user", false).unwrap();
+  assert!(!ambiguous.permits(&child));
+  for segment in ["..", "%2e", "%2F", "%5C", "%252F", "%", "%zz", "%3B", "%01", "%ff"] {
+    let address = format!("https://example.test/dav/{segment}/");
+    assert!(CredentialTarget::new(&address, "user", false).is_err(), "{address}");
+  }
+}
+
+/// 身份不符时跳过系统授权，授权失败和没有匹配项保留不同的错误语义。
+/// @since Beta v0.14.2
+#[test]
+fn unlock_only_reads_password_after_matching_the_target() {
+  let saved: CredentialIdentity =
+    CredentialIdentity::new("https://example.test/dav/".into(), "user".into(), false).unwrap();
+  let other = CredentialTarget::new("https://example.test/dav/", "other", false).unwrap();
+  let missed = saved.clone().unlock(&other, |_| panic!("unexpected password access"));
+  assert!(matches!(missed, Ok(None)));
+  let target = CredentialTarget::new("https://example.test/dav/child", "user", false).unwrap();
+  let denied = saved.clone().unlock(&target, |_| Err(StorageError::Failed));
+  assert!(matches!(denied, Err(StorageError::Failed)));
+  let unlocked = saved
+    .clone()
+    .unlock(&target, |identity| {
+      assert_eq!(identity, &saved);
+      Ok(Zeroizing::new("synthetic".to_owned()))
+    })
+    .unwrap()
+    .unwrap();
+  assert_eq!(unlocked.identity, saved);
+  assert_eq!(unlocked.password.as_str(), "synthetic");
 }
 
 /// 协议确认与平台保存限额在系统调用前拒绝；手输仍保持 4096 字节。

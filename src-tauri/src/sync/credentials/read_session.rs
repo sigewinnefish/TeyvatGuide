@@ -1,8 +1,7 @@
 //! 短期凭据读取会话，只在 Rust 内存中缓存已解锁的密码。
 //! @since Beta v0.14.2
 
-use super::CredentialResult;
-use super::{CredentialIdentity, MISSING, load_saved, metadata_for_target};
+use super::{CredentialIdentity, CredentialResult, load_saved, verify_cached_identity};
 use std::time::{Duration, Instant, SystemTime};
 use std::{
   collections::HashMap,
@@ -158,7 +157,7 @@ fn snapshot(service: &str, token: &str) -> Result<SessionSnapshot, &'static str>
   })
 }
 
-/// 确认 native metadata 校验期间会话仍未被关闭或替换。
+/// 确认系统解锁期间会话仍未被关闭或替换。
 /// @since Beta v0.14.2
 fn is_current(service: &str, token: &str, generation: u64) -> bool {
   let sessions = lock_sessions();
@@ -167,19 +166,17 @@ fn is_current(service: &str, token: &str, generation: u64) -> bool {
     .is_some_and(|session| session.token == token && session.generation == generation)
 }
 
-/// 仅在当前会话和 generation 仍匹配时清除缓存。
+/// 在同一锁内核对会话和 generation 后清除缓存，迟到的错误不得影响新会话。
 /// @since Beta v0.14.2
-fn invalidate_current(service: &str, token: &str, generation: u64) -> bool {
+fn invalidate_current(service: &str, token: &str, generation: u64) -> CredentialResult<()> {
   let mut sessions = lock_sessions();
-  let Some(session) = sessions.get_mut(service) else {
-    return false;
-  };
+  let session = sessions.get_mut(service).ok_or(SESSION_INVALID)?;
   if session.token != token || session.generation != generation {
-    return false;
+    return Err(SESSION_INVALID);
   }
   session.generation = next_generation();
   session.cache.take();
-  true
+  Ok(())
 }
 
 /// 在 metadata 复核完成后复制一次当前缓存密码，期间不执行 native I/O。
@@ -273,22 +270,11 @@ pub(crate) fn load_for_read_session(
   loop {
     match snapshot(service, token)? {
       SessionSnapshot::Cached { generation, identity } => {
-        let metadata = match metadata_for_target(service, address, username, unsafe_http) {
-          Ok(metadata) => metadata,
-          Err(error) => {
-            if !is_current(service, token, generation) {
-              return Err(SESSION_INVALID);
-            }
-            invalidate_current(service, token, generation);
-            return Err(error);
-          }
-        };
-        if metadata != identity {
-          if !is_current(service, token, generation) {
-            return Err(SESSION_INVALID);
-          }
-          invalidate_current(service, token, generation);
-          return Err(MISSING);
+        if let Err(error) =
+          verify_cached_identity(service, address, username, unsafe_http, &identity)
+        {
+          invalidate_current(service, token, generation)?;
+          return Err(error);
         }
         if let Some(password) = cached_password(service, token, generation)? {
           return Ok(password);
@@ -321,3 +307,7 @@ pub(crate) fn load_for_read_session(
     }
   }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/record_sync/credentials_session.rs"]
+mod tests;

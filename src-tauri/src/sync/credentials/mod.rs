@@ -3,6 +3,7 @@
 
 use super::webdav::{parse_directory, validate_password, validate_username};
 use serde::Serialize;
+use url::Url;
 use zeroize::Zeroizing;
 
 mod read_session;
@@ -16,7 +17,9 @@ mod platform;
 mod platform;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod platform {
-  use super::{CredentialIdentity, StorageError, StorageResult, StoredCredential};
+  use super::{
+    CredentialIdentity, CredentialTarget, StorageError, StorageResult, StoredCredential,
+  };
   pub(super) const MAX_PASSWORD_BYTES: usize = 0;
   /// 其他平台没有本机密码存储实现。
   /// @since Beta v0.14.2
@@ -30,7 +33,7 @@ mod platform {
   }
   /// 不读取其他平台的密码。
   /// @since Beta v0.14.2
-  pub(super) fn read(_: &str) -> StorageResult<Option<StoredCredential>> {
+  pub(super) fn read(_: &str, _: &CredentialTarget<'_>) -> StorageResult<Option<StoredCredential>> {
     Err(StorageError::Unavailable)
   }
   /// 不把密码写入替代文件。
@@ -75,12 +78,79 @@ fn storage_failure(error: StorageError, fallback: &'static str) -> &'static str 
   }
 }
 
-/// 同一系统凭据项中的非秘密身份；匹配完整原始目录和用户名。
+/// 保存原始目录和用户名，解析结果只在 Rust 内部用于范围匹配。
 /// @since Beta v0.14.2
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct CredentialIdentity {
-  address: String,
-  username: String,
+struct CredentialIdentity<S = String> {
+  address: S,
+  username: S,
+  #[serde(skip)]
+  url: Url,
+}
+
+/// 读取目标借用请求参数，不额外复制地址和用户名。
+/// @since Beta v0.14.2
+type CredentialTarget<'a> = CredentialIdentity<&'a str>;
+
+impl<S: AsRef<str>> CredentialIdentity<S> {
+  /// 保存、读取与网络请求共用相同地址和用户名规则。
+  /// @since Beta v0.14.2
+  fn new(address: S, username: S, unsafe_http: bool) -> CredentialResult<Self> {
+    let url = parse_directory(address.as_ref(), unsafe_http)?;
+    validate_username(username.as_ref())?;
+    Ok(Self { address, username, url })
+  }
+
+  /// parse_directory 已检查原始段编码。跨目录复用还须排除反斜杠和空段，
+  /// 并按实际请求的序列化路径逐段比较，避免不同编码扩大授权范围。
+  /// @since Beta v0.14.2
+  fn scope_segments(&self) -> Option<impl Iterator<Item = &str>> {
+    let address = self.address.as_ref();
+    let (_, rest) = address.split_once("://")?;
+    if address.contains('\\') || rest.contains("//") {
+      return None;
+    }
+    // 仅原始地址也无路径段时，才把解析后的 "/" 视为可匹配任意子目录的根。
+    let has_path = rest.split_once('/').is_some_and(|(_, path)| !path.is_empty());
+    let path = self.url.path().strip_prefix('/')?;
+    let path = path.strip_suffix('/').unwrap_or(path);
+    Some(path.split('/').filter(move |_| has_path))
+  }
+
+  /// 仅允许同账号、同源且处于已存目录范围内的目标读取密码。
+  /// @since Beta v0.14.2
+  fn permits(&self, target: &CredentialTarget<'_>) -> bool {
+    if self.username.as_ref() != target.username {
+      return false;
+    }
+    // 原始地址完全相同的历史凭据保留兼容性，但不能借此扩大子目录范围。
+    if self.address.as_ref() == target.address {
+      return true;
+    }
+    if self.url.origin() != target.url.origin() {
+      return false;
+    }
+    let (Some(mut root), Some(mut child)) = (self.scope_segments(), target.scope_segments()) else {
+      return false;
+    };
+    root.all(|segment| child.next() == Some(segment))
+  }
+}
+
+impl CredentialIdentity {
+  /// 目标不匹配时不触发系统授权。解锁回调只可读取这份身份对应的密码。
+  /// @since Beta v0.14.2
+  fn unlock(
+    self,
+    target: &CredentialTarget<'_>,
+    read_password: impl FnOnce(&Self) -> StorageResult<Zeroizing<String>>,
+  ) -> StorageResult<Option<StoredCredential>> {
+    if !self.permits(target) {
+      return Ok(None);
+    }
+    let password = read_password(&self)?;
+    Ok(Some(StoredCredential { identity: self, password }))
+  }
 }
 
 /// 系统读取的密码仅由 Rust 请求使用，退出作用域时清零 Rust 持有的副本。
@@ -101,14 +171,6 @@ pub(crate) struct CredentialStatus {
   saved: Option<CredentialIdentity>,
 }
 
-/// 保存、读取与网络请求共用相同地址和用户名规则。
-/// @since Beta v0.14.2
-fn validate_identity(address: &str, username: &str, unsafe_http: bool) -> CredentialResult<()> {
-  parse_directory(address, unsafe_http)?;
-  validate_username(username)?;
-  Ok(())
-}
-
 /// 输入禁止 NUL，故一个分隔符即可无损保存身份，无需自定义密码信封。
 /// @since Beta v0.14.2
 fn encode_identity(identity: &CredentialIdentity) -> Vec<u8> {
@@ -127,8 +189,8 @@ fn decode_identity(bytes: &[u8]) -> StorageResult<CredentialIdentity> {
   }
   let text = std::str::from_utf8(bytes).map_err(|_| StorageError::Failed)?;
   let (address, username) = text.split_once('\0').ok_or(StorageError::Failed)?;
-  validate_identity(address, username, true).map_err(|_| StorageError::Failed)?;
-  Ok(CredentialIdentity { address: address.to_owned(), username: username.to_owned() })
+  CredentialIdentity::new(address.to_owned(), username.to_owned(), true)
+    .map_err(|_| StorageError::Failed)
 }
 
 /// 只查元数据；不可读的旧项仍保留忘记入口，不为状态读取密码。
@@ -156,7 +218,7 @@ pub(crate) fn save(
   password: &str,
   unsafe_http: bool,
 ) -> CredentialResult<()> {
-  validate_identity(&address, &username, unsafe_http)?;
+  let identity = CredentialIdentity::new(address, username, unsafe_http)?;
   validate_password(password)?;
   if password.is_empty() {
     return Err(MISSING);
@@ -165,106 +227,30 @@ pub(crate) fn save(
     return Err(TOO_LONG);
   }
   invalidate(service);
-  let saved = StoredCredential {
-    identity: CredentialIdentity { address, username },
-    password: Zeroizing::new(password.to_owned()),
-  };
+  let saved = StoredCredential { identity, password: Zeroizing::new(password.to_owned()) };
   platform::replace(service, &saved).map_err(|error| storage_failure(error, SAVE_FAILED))
 }
 
-/// 限制凭据只用于已保存的同源地址及子目录，不扩大旧凭据的授权范围。
+/// 缓存每次复用前都要核对系统条目的完整身份和本次请求范围。
 /// @since Beta v0.14.2
-pub(crate) fn address_in_scope(root: &str, target: &str, unsafe_http: bool) -> bool {
-  let (Ok(root_url), Ok(target_url)) =
-    (parse_directory(root, unsafe_http), parse_directory(target, unsafe_http))
-  else {
-    return false;
-  };
-  // 原始地址完全相同的历史凭据保留兼容性，但不能借此扩大子目录范围。
-  if root == target {
-    return true;
-  }
-  if root_url.origin() != target_url.origin() {
-    return false;
-  }
-  let (Some(root_segments), Some(target_segments)) = (scope_segments(root), scope_segments(target))
-  else {
-    return false;
-  };
-  target_segments.starts_with(&root_segments)
-}
-
-/// 在 URL 归一化之前按段拒绝越级、编码分隔符和二次编码歧义。
-/// @since Beta v0.14.2
-fn scope_segments(address: &str) -> Option<Vec<String>> {
-  if address.contains('\\') {
-    return None;
-  }
-  let (_, rest) = address.split_once("://")?;
-  let path = rest.find('/').map_or("/", |index| &rest[index..]);
-  if path.contains("//") {
-    return None;
-  }
-  let path = path.strip_prefix('/')?;
-  let path = path.strip_suffix('/').unwrap_or(path);
-  if path.is_empty() {
-    return Some(Vec::new());
-  }
-  let validated: Option<Vec<String>> = path
-    .split('/')
-    .map(|segment| {
-      let bytes = segment.as_bytes();
-      for (index, byte) in bytes.iter().enumerate() {
-        if *byte == b'%'
-          && (index + 2 >= bytes.len()
-            || !bytes[index + 1].is_ascii_hexdigit()
-            || !bytes[index + 2].is_ascii_hexdigit())
-        {
-          return None;
-        }
-      }
-      let decoded = percent_encoding::percent_decode_str(segment).decode_utf8().ok()?;
-      if decoded.is_empty()
-        || decoded == "."
-        || decoded == ".."
-        || decoded.contains(['/', '\\', ';'])
-        || decoded.chars().any(|ch| ch.is_control())
-        || decoded
-          .as_bytes()
-          .windows(3)
-          .any(|part| part[0] == b'%' && part[1].is_ascii_hexdigit() && part[2].is_ascii_hexdigit())
-      {
-        return None;
-      }
-      Some(decoded.into_owned())
-    })
-    .collect();
-  validated?;
-  let url = url::Url::parse(address).ok()?;
-  let path = url.path().strip_prefix('/')?;
-  let path = path.strip_suffix('/').unwrap_or(path);
-  Some(path.split('/').map(str::to_owned).collect())
-}
-
-/// 读取并校验目标地址可使用的本机凭据身份。
-/// @since Beta v0.14.2
-fn metadata_for_target(
+fn verify_cached_identity(
   service: &str,
   address: &str,
   username: &str,
   unsafe_http: bool,
-) -> CredentialResult<CredentialIdentity> {
-  validate_identity(address, username, unsafe_http)?;
+  cached: &CredentialIdentity,
+) -> CredentialResult<()> {
+  let target = CredentialTarget::new(address, username, unsafe_http)?;
   let identity = platform::metadata(service)
     .map_err(|error| storage_failure(error, READ_FAILED))?
     .ok_or(MISSING)?;
-  if identity.username != username || !address_in_scope(&identity.address, address, unsafe_http) {
+  if identity != *cached || !identity.permits(&target) {
     return Err(MISSING);
   }
-  Ok(identity)
+  Ok(())
 }
 
-/// 读取并校验完整本机凭据，授权期间继续核对身份是否发生变化。
+/// 读取目标先通过输入校验，再由平台在解锁密码前匹配同一条目的身份。
 /// @since Beta v0.14.2
 fn load_saved(
   service: &str,
@@ -272,12 +258,10 @@ fn load_saved(
   username: &str,
   unsafe_http: bool,
 ) -> CredentialResult<StoredCredential> {
-  let identity = metadata_for_target(service, address, username, unsafe_http)?;
-  let saved =
-    platform::read(service).map_err(|error| storage_failure(error, READ_FAILED))?.ok_or(MISSING)?;
-  if saved.identity != identity {
-    return Err(MISSING);
-  }
+  let target = CredentialTarget::new(address, username, unsafe_http)?;
+  let saved = platform::read(service, &target)
+    .map_err(|error| storage_failure(error, READ_FAILED))?
+    .ok_or(MISSING)?;
   if saved.password.is_empty()
     || saved.password.len() > platform::MAX_PASSWORD_BYTES
     || validate_password(&saved.password).is_err()

@@ -3,7 +3,7 @@
 //! 密码由 macOS Keychain Services 加密和访问控制；本模块不创建或管理独立密钥。
 //! @since Beta v0.14.2
 
-use super::{CredentialIdentity, StorageError, StorageResult, StoredCredential};
+use super::{CredentialIdentity, CredentialTarget, StorageError, StorageResult, StoredCredential};
 use core_foundation::{
   array::{CFArrayGetCount, CFArrayGetTypeID, CFArrayGetValueAtIndex, CFArrayRef},
   base::{CFGetTypeID, CFType, TCFType},
@@ -285,9 +285,6 @@ fn metadata_for_keychain(
     Err(StorageError::Missing) => return Ok(None),
     Err(error) => return Err(error),
   };
-  if matching_count(&result)? != 1 {
-    return Err(StorageError::Failed);
-  }
   let dictionary = single_dictionary(&result)?;
   identity_attribute(&dictionary).map(Some)
 }
@@ -299,23 +296,25 @@ pub(super) fn metadata(service: &str) -> StorageResult<Option<CredentialIdentity
   with_keychain(|keychain| metadata_for_keychain(keychain, &service))
 }
 
-/// 读取唯一原生项：metadata 先确认唯一，再以 DataOne 读取密码。
+/// 在同一钥匙串中先核对唯一项和授权范围，解锁后再次核对完整身份。
 /// @since Beta v0.14.2
-pub(super) fn read(service: &str) -> StorageResult<Option<StoredCredential>> {
+pub(super) fn read(
+  service: &str,
+  target: &CredentialTarget<'_>,
+) -> StorageResult<Option<StoredCredential>> {
   let service = scoped_service(service)?;
   with_keychain(|keychain| {
-    let metadata = match metadata_for_keychain(keychain, &service)? {
-      Some(metadata) => metadata,
-      None => return Ok(None),
+    let Some(metadata) = metadata_for_keychain(keychain, &service)? else {
+      return Ok(None);
     };
-    let result = copy_matching(&data_query(keychain, &service))?;
-    let dictionary = single_dictionary(&result)?;
-    let data_identity = identity_attribute(&dictionary)?;
-    if data_identity.address != metadata.address || data_identity.username != metadata.username {
-      return Err(StorageError::Failed);
-    }
-    let password = password_attribute(&dictionary)?;
-    Ok(Some(StoredCredential { identity: metadata, password }))
+    metadata.unlock(target, |expected| {
+      let result = copy_matching(&data_query(keychain, &service))?;
+      let dictionary = single_dictionary(&result)?;
+      if identity_attribute(&dictionary)? != *expected {
+        return Err(StorageError::Failed);
+      }
+      password_attribute(&dictionary)
+    })
   })
 }
 
@@ -328,10 +327,7 @@ pub(super) fn replace(service: &str, stored: &StoredCredential) -> StorageResult
     return Err(StorageError::Failed);
   }
   let password = stored.password.as_bytes();
-  if password.is_empty()
-    || password.len() > MAX_PASSWORD_BYTES
-    || std::str::from_utf8(password).is_err()
-  {
+  if password.is_empty() || password.len() > MAX_PASSWORD_BYTES {
     return Err(StorageError::Failed);
   }
 

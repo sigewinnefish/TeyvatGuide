@@ -10,16 +10,14 @@ use windows_sys::Win32::{
 /// 合成的最小 WebDAV 身份，不访问系统凭据库。
 /// @since Beta v0.14.2
 fn identity() -> CredentialIdentity {
-  CredentialIdentity { address: "https://example.test/dav/".into(), username: "test-user".into() }
+  CredentialIdentity::new("https://example.test/dav/".into(), "test-user".into(), false).unwrap()
 }
 
 /// 跨越多个属性分片的合成身份。
 /// @since Beta v0.14.2
 fn multi_identity() -> CredentialIdentity {
-  CredentialIdentity {
-    address: format!("https://example.test/{}", "a".repeat(270)),
-    username: "test-user".into(),
-  }
+  let address = format!("https://example.test/{}", "a".repeat(270));
+  CredentialIdentity::new(address, "test-user".into(), false).unwrap()
 }
 
 /// 仅为纯内存边界测试构造 API 指针视图。
@@ -45,7 +43,7 @@ fn identity_attributes_roundtrip_without_relying_on_os_order() {
 fn identity_attributes_reject_missing_duplicate_and_oversized_chunks() {
   let mut missing = identity_attributes("TeyvatGuide", &multi_identity()).unwrap();
   missing.pop();
-  let mut raw = raw_attributes(&mut missing);
+  let raw = raw_attributes(&mut missing);
   assert!(decode_attributes(raw.as_ptr(), raw.len() as u32).is_err());
 
   let mut duplicate = identity_attributes("TeyvatGuide", &identity()).unwrap();
@@ -70,10 +68,8 @@ fn identity_attributes_reject_missing_duplicate_and_oversized_chunks() {
 #[test]
 fn identity_attributes_keep_the_full_21_chunk_capacity() {
   let prefix = "https://example.test/";
-  let largest = CredentialIdentity {
-    address: format!("{prefix}{}", "a".repeat(MAX_ADDRESS_BYTES - prefix.len())),
-    username: "u".repeat(MAX_USERNAME_BYTES),
-  };
+  let address = format!("{prefix}{}", "a".repeat(MAX_ADDRESS_BYTES - prefix.len()));
+  let largest = CredentialIdentity::new(address, "u".repeat(MAX_USERNAME_BYTES), false).unwrap();
   let mut attributes = identity_attributes("TeyvatGuide", &largest).unwrap();
   assert_eq!(attributes.len(), MAX_ATTRIBUTE_COUNT);
   let mut raw = raw_attributes(&mut attributes);

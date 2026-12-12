@@ -9,9 +9,10 @@
 - `weak_etag.rs`：弱 ETag 语法和兼容模式写入文件名的限制。
 - `commands.rs`：IPC 参数、平台与主窗口合同。
 - `credentials.rs`：凭据保存/复用前的协议授权和身份绑定边界。
+- `credentials_session.rs`：仅用内存数据验证凭据会话的失效与替换。
 - `e2e.rs`：需要显式配置的隔离数据库与 WebDAV 验收，默认忽略。
 
-这些文件由 `src/sync/{commands.rs,data.rs,webdav.rs,webdav/transport.rs}` 和 `src/sync/credentials/mod.rs` 的 `#[cfg(test)]` 路径声明挂载，仍是原模块的子模块，保留私有实现访问与测试用例名称，完整模块路径随归并调整；不是新建独立集成测试 crate，也不把内部实现改成公开 API。测试专用的下载包装器位于 `webdav.rs`，生产构建不包含它。独立 WebDAV 验收只发布并读取固定 v3，不按记录内容选择版本，也不自动改写或清理旧目录。
+这些文件由 `src/sync/{commands.rs,data.rs,webdav.rs,webdav/transport.rs}` 和 `src/sync/credentials/{mod.rs,read_session.rs,macos.rs,windows.rs}` 的 `#[cfg(test)]` 路径声明挂载，仍是原模块的子模块，保留私有实现访问与测试用例名称，完整模块路径随归并调整；不是新建独立集成测试 crate，也不把内部实现改成公开 API。测试专用的下载包装器位于 `webdav.rs`，生产构建不包含它。独立 WebDAV 验收只发布并读取固定 v3，不按记录内容选择版本，也不自动改写或清理旧目录。
 
 在 `src-tauri` 中运行现有库测试：
 

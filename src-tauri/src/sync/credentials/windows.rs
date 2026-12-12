@@ -2,8 +2,8 @@
 //! @since Beta v0.14.2
 
 use super::{
-  CredentialIdentity, StorageError, StorageResult, StoredCredential, decode_identity,
-  encode_identity,
+  CredentialIdentity, CredentialTarget, StorageError, StorageResult, StoredCredential,
+  decode_identity, encode_identity,
 };
 use std::{ffi::c_void, ptr, slice};
 use windows_sys::Win32::{
@@ -96,11 +96,11 @@ impl Drop for CredentialGuard {
   }
 }
 
-/// 读取单个 Generic Credential，并在 guard 作用域内执行有限解析。
+/// 从一次 CredReadW 的返回块中解析身份，回调只能在 guard 作用域内访问同一项。
 /// @since Beta v0.14.2
 fn with_credential<T>(
   service: &str,
-  callback: impl FnOnce(&CREDENTIALW) -> StorageResult<T>,
+  callback: impl FnOnce(&CREDENTIALW, CredentialIdentity) -> StorageResult<Option<T>>,
 ) -> StorageResult<Option<T>> {
   let target = target_name(service)?;
   let mut credential = ptr::null_mut();
@@ -116,7 +116,12 @@ fn with_credential<T>(
   }
   let guard = CredentialGuard(credential);
   // SAFETY: guard 保证 CredentialW 在 callback 返回前有效。
-  callback(unsafe { &*guard.0 }).map(Some)
+  let credential = unsafe { &*guard.0 };
+  if credential.Type != CRED_TYPE_GENERIC {
+    return Err(StorageError::Failed);
+  }
+  let identity = decode_attributes(credential.Attributes, credential.AttributeCount)?;
+  callback(credential, identity)
 }
 
 /// 生成固定编号的完整身份属性，不借用 Generic UserName 字段。
@@ -242,12 +247,7 @@ fn decode_attributes(
 /// 只返回身份元数据，不复制或解析 CredentialBlob。
 /// @since Beta v0.14.2
 pub(super) fn metadata(service: &str) -> StorageResult<Option<CredentialIdentity>> {
-  with_credential(service, |credential| {
-    if credential.Type != CRED_TYPE_GENERIC {
-      return Err(StorageError::Failed);
-    }
-    decode_attributes(credential.Attributes, credential.AttributeCount)
-  })
+  with_credential(service, |_, identity| Ok(Some(identity)))
 }
 
 /// 读取并立即验证有界 UTF-8 密码；Rust 副本退出作用域时清零。
@@ -267,16 +267,14 @@ fn password_from_credential(credential: &CREDENTIALW) -> StorageResult<Zeroizing
   Ok(Zeroizing::new(text.to_owned()))
 }
 
-/// 读取完整身份和系统保存的 UTF-8 密码。
+/// 核对同一返回块中的完整身份和授权范围后才解析密码。
 /// @since Beta v0.14.2
-pub(super) fn read(service: &str) -> StorageResult<Option<StoredCredential>> {
-  with_credential(service, |credential| {
-    if credential.Type != CRED_TYPE_GENERIC {
-      return Err(StorageError::Failed);
-    }
-    let identity = decode_attributes(credential.Attributes, credential.AttributeCount)?;
-    let password = password_from_credential(credential)?;
-    Ok(StoredCredential { identity, password })
+pub(super) fn read(
+  service: &str,
+  target: &CredentialTarget<'_>,
+) -> StorageResult<Option<StoredCredential>> {
+  with_credential(service, |credential, identity| {
+    identity.unlock(target, |_| password_from_credential(credential))
   })
 }
 

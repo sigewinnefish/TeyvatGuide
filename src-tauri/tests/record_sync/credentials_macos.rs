@@ -5,7 +5,9 @@
 //! @since Beta v0.14.2
 
 use super::*;
-use core_foundation::{base::TCFType, data::CFData, dictionary::CFMutableDictionary};
+use core_foundation::{
+  array::CFArray, base::TCFType, data::CFData, dictionary::CFMutableDictionary,
+};
 use zeroize::Zeroizing;
 
 /// 仅使用原生 service 命名空间，避免读取上一轮试验条目。
@@ -25,6 +27,18 @@ fn service_scope_rejects_invalid_identifiers() {
   assert!(matches!(scoped_service(""), Err(StorageError::Failed)));
   assert!(matches!(scoped_service("bad\0service"), Err(StorageError::Failed)));
   assert!(matches!(scoped_service(&"x".repeat(MAX_SERVICE_BYTES)), Err(StorageError::Failed)));
+}
+
+/// 唯一项查询允许单一字典或单元素数组，重复项在读取身份和密码前即被拒绝。
+/// @since Beta v0.14.2
+#[test]
+fn metadata_requires_one_dictionary() {
+  let dictionary = CFMutableDictionary::<CFString, CFType>::new().to_immutable();
+  assert!(single_dictionary(&dictionary.as_CFType()).is_ok());
+  let one = CFArray::from_CFTypes(std::slice::from_ref(&dictionary));
+  assert!(single_dictionary(&one.as_CFType()).is_ok());
+  let duplicate = CFArray::from_CFTypes(&[dictionary.clone(), dictionary]);
+  assert!(matches!(single_dictionary(&duplicate.as_CFType()), Err(StorageError::Failed)));
 }
 
 /// 将测试输入放入属性字典，复用生产路径的 CFData 长度和 UTF-8 校验。
