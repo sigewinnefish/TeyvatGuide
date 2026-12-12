@@ -6,7 +6,7 @@
         v-if="props.ids.length > 0"
         :aria-controls="manualSectionId"
         :aria-expanded="manualInputVisible"
-        :disabled="props.busy"
+        :disabled="inputLocked"
         class="tco-webdav-history-manual-link tg-text-button"
         type="button"
         @click="toggleManualInput"
@@ -50,7 +50,7 @@
         <input
           :id="manualInputId"
           v-model="model"
-          :disabled="props.busy"
+          :disabled="inputLocked"
           autocomplete="off"
           class="tco-webdav-history-input"
           placeholder="完整快照 ID"
@@ -74,17 +74,6 @@
         </button>
       </div>
     </form>
-    <div v-if="props.metadataError !== ''" class="tco-webdav-history-metadata-error" role="alert">
-      <span>{{ props.metadataError }}</span>
-      <button
-        :disabled="props.busy || props.metadataLoading"
-        class="tg-text-button"
-        type="button"
-        @click="retryMetadata"
-      >
-        重试
-      </button>
-    </div>
     <ul v-if="historyRows.length > 0" class="tco-webdav-history-list">
       <li v-for="row in historyRows" :key="row.snapshotId" class="tco-webdav-history-card">
         <v-icon aria-hidden="true" class="tco-webdav-history-icon" icon="mdi-history" size="20" />
@@ -98,24 +87,20 @@
             </span>
 
             <div class="tco-webdav-history-row-actions">
-              <span
-                v-if="props.metadataLoading && row.summary === undefined"
-                class="tco-webdav-history-metadata-pending"
+              <button
+                v-if="!row.summary"
+                :disabled="props.busy"
+                class="tg-text-button"
+                type="button"
+                @click="emits('summary', row.snapshotId, false)"
               >
-                <v-progress-circular
-                  aria-hidden="true"
-                  indeterminate
-                  size="14"
-                  tag="span"
-                  width="2"
-                />
-                读取摘要…
-              </span>
+                {{ props.loadingSummaryId === row.snapshotId ? "读取摘要…" : "查看摘要" }}
+              </button>
               <span v-else class="tco-webdav-history-modified">
-                {{ formatModifiedAt(row.summary?.modifiedAt) }}
+                {{ formatModifiedAt(row.summary.modifiedAt) }}
               </span>
               <button
-                :disabled="props.busy"
+                :disabled="inputLocked"
                 aria-label="复制快照 ID"
                 class="tco-webdav-history-copy tg-icon-button"
                 title="复制快照 ID"
@@ -145,57 +130,38 @@
               </button>
             </div>
           </div>
-          <div class="tco-webdav-history-data">
-            <span
-              v-if="props.metadataLoading && row.summary === undefined"
-              aria-hidden="true"
-              class="tco-webdav-history-metadata-placeholder"
-            />
-            <template v-else-if="row.summary?.error">
-              <span class="tco-webdav-history-row-error">摘要读取失败</span>
-              <button
-                :disabled="props.busy || props.metadataLoading"
-                class="tg-text-button"
-                type="button"
-                @click="retryMetadata"
-              >
-                重试
-              </button>
-            </template>
-            <template v-else-if="row.summary !== undefined">
-              <template v-if="row.summary.counts !== null">
-                <span class="tco-webdav-history-data-item">
-                  <span>祈愿</span>
-                  <strong>{{ row.summary.counts.gachaRecords }}</strong>
-                </span>
-                <span class="tco-webdav-history-data-item">
-                  <span>深渊</span>
-                  <strong>{{ row.summary.counts.spiralAbyss }}</strong>
-                </span>
-                <span class="tco-webdav-history-data-item">
-                  <span>剧诗</span>
-                  <strong>{{ row.summary.counts.roleCombat }}</strong>
-                </span>
-                <span class="tco-webdav-history-data-item">
-                  <span>危战</span>
-                  <strong>{{ row.summary.counts.hardChallenge }}</strong>
-                </span>
-              </template>
-              <button
-                v-else
-                :disabled="props.busy"
-                class="tg-text-button"
-                type="button"
-                @click="emits('counts', row.snapshotId)"
-              >
-                {{ props.loadingCountsId === row.snapshotId ? "读取中…" : "查看统计" }}
-              </button>
+          <div v-if="row.summary" class="tco-webdav-history-data">
+            <template v-if="row.summary.counts !== null">
               <span class="tco-webdav-history-data-item">
-                <span>大小</span>
-                <strong>{{ formatByteLength(row.summary.byteLength) }}</strong>
+                <span>祈愿</span>
+                <strong>{{ row.summary.counts.gachaRecords }}</strong>
+              </span>
+              <span class="tco-webdav-history-data-item">
+                <span>深渊</span>
+                <strong>{{ row.summary.counts.spiralAbyss }}</strong>
+              </span>
+              <span class="tco-webdav-history-data-item">
+                <span>剧诗</span>
+                <strong>{{ row.summary.counts.roleCombat }}</strong>
+              </span>
+              <span class="tco-webdav-history-data-item">
+                <span>危战</span>
+                <strong>{{ row.summary.counts.hardChallenge }}</strong>
               </span>
             </template>
-            <span v-else>摘要不可用</span>
+            <button
+              v-else
+              :disabled="props.busy"
+              class="tg-text-button"
+              type="button"
+              @click="emits('summary', row.snapshotId, true)"
+            >
+              {{ props.loadingSummaryId === row.snapshotId ? "读取中…" : "查看统计" }}
+            </button>
+            <span class="tco-webdav-history-data-item">
+              <span>大小</span>
+              <strong>{{ formatByteLength(row.summary.byteLength) }}</strong>
+            </span>
           </div>
         </div>
       </li>
@@ -216,10 +182,8 @@ type TcoWebdavHistoryProps = {
   currentId: string | null;
   busy: boolean;
   loadingId: string | null;
-  summaries: Array<TGApp.App.RecordSync.SnapshotSummary>;
-  metadataLoading: boolean;
-  loadingCountsId: string | null;
-  metadataError: string;
+  summaries: TGApp.App.RecordSync.SnapshotSummaryCache;
+  loadingSummaryId: string | null;
   page: number;
   total: number;
   pageSize: number;
@@ -232,8 +196,7 @@ type TcoWebdavHistoryProps = {
 type TcoWebdavHistoryEmits = {
   pull: [snapshotId: string];
   page: [page: number];
-  retry: [];
-  counts: [snapshotId: string];
+  summary: [snapshotId: string, includeCounts: boolean];
 };
 
 /**
@@ -271,10 +234,11 @@ const snapshotDateFormatter = new Intl.DateTimeFormat("zh-CN", {
 const historyRows = computed<Array<TcoWebdavHistoryRow>>(() =>
   props.ids.map((snapshotId) => ({
     snapshotId,
-    summary: props.summaries.find((summary) => summary.snapshotId === snapshotId),
+    summary: props.summaries[snapshotId],
   })),
 );
 const manualInputVisible = computed<boolean>(() => props.ids.length === 0 || manualExpanded.value);
+const inputLocked = computed<boolean>(() => props.busy && props.loadingSummaryId === null);
 const canPullManual = computed<boolean>(() => !props.busy && model.value.trim() !== "");
 const manualPullLoading = computed<boolean>(
   () => props.busy && props.loadingId === model.value.trim() && pullOrigin.value === "manual",
@@ -287,7 +251,7 @@ function shortSnapshotId(snapshotId: string): string {
   return `${snapshotId.slice(0, 8)}…${snapshotId.slice(-8)}`;
 }
 
-function formatModifiedAt(modifiedAt: string | null | undefined): string {
+function formatModifiedAt(modifiedAt: string | null): string {
   if (!modifiedAt) return "时间未知";
   const timestamp = Date.parse(modifiedAt);
   if (!Number.isFinite(timestamp)) return "时间未知";
@@ -312,7 +276,7 @@ function isListLoading(snapshotId: string): boolean {
 }
 
 async function copySnapshotId(snapshotId: string): Promise<void> {
-  if (props.busy) return;
+  if (inputLocked.value) return;
   try {
     await navigator.clipboard.writeText(snapshotId);
     showSnackbar.success("已复制快照 ID");
@@ -322,13 +286,8 @@ async function copySnapshotId(snapshotId: string): Promise<void> {
 }
 
 function toggleManualInput(): void {
-  if (props.busy) return;
+  if (inputLocked.value) return;
   manualExpanded.value = !manualExpanded.value;
-}
-
-function retryMetadata(): void {
-  if (props.busy || props.metadataLoading) return;
-  emits("retry");
 }
 
 function changePage(page: number): void {
@@ -424,23 +383,6 @@ function pullManual(): void {
   }
 }
 
-.tco-webdav-history-metadata-error {
-  display: flex;
-  min-width: 0;
-  flex-shrink: 0;
-  align-items: center;
-  color: var(--box-text-5);
-  font-size: 12px;
-  gap: 8px;
-  line-height: 20px;
-
-  > span {
-    min-width: 0;
-    flex: 1;
-    overflow-wrap: anywhere;
-  }
-}
-
 .tco-webdav-history-list {
   display: flex;
   overflow: hidden auto;
@@ -508,21 +450,11 @@ function pullManual(): void {
 .tco-webdav-history-modified {
   overflow: hidden;
   min-width: 0;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tco-webdav-history-modified,
-.tco-webdav-history-metadata-pending {
   color: var(--box-text-4);
   font-size: 12px;
   line-height: 20px;
-}
-
-.tco-webdav-history-metadata-pending {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tco-webdav-history-data {
@@ -549,18 +481,6 @@ function pullManual(): void {
     color: var(--box-text-2);
     font-weight: 600;
   }
-}
-
-.tco-webdav-history-row-error {
-  color: var(--box-text-5);
-}
-
-.tco-webdav-history-metadata-placeholder {
-  width: 160px;
-  max-width: 100%;
-  height: 24px;
-  border-radius: 999px;
-  background: var(--box-bg-2);
 }
 
 .tco-webdav-history-manual-controls {

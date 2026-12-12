@@ -113,6 +113,9 @@ declare namespace TGApp.App.RecordSync {
     error: string | null;
   };
 
+  /** 当前目录中已成功读取的历史快照概要，按快照 ID 缓存。 @since Beta v0.14.2 */
+  type SnapshotSummaryCache = Partial<Record<string, SnapshotSummary>>;
+
   /** 可采用快照的高难记录类型。 @since Beta v0.14.2 */
   type ConflictChallengeTable = "SpiralAbyss" | "RoleCombat" | "HardChallenge";
 

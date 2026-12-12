@@ -23,6 +23,8 @@ import type {
   WebdavSyncState,
 } from "./useWebdavSyncState.js";
 
+const connectionTestLifetimeMs = 30_000;
+
 /**
  * 创建 WebDAV 同步向导的异步操作。
  * @since Beta v0.14.2
@@ -46,8 +48,7 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
     historyView,
     resultView,
     historyPage,
-    loadingCountsId,
-    historyMetadataError,
+    loadingSummaryId,
     historySummaryCache,
     historyPageIds,
     pullSource,
@@ -85,18 +86,23 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
   } = state;
   const credentials = createWebdavSyncCredentials(state);
   const { isCurrentEndpoint, invokeWithCredentialSession, saveCredential } = credentials;
+  let connectionTestSucceededAt = 0;
 
   /**
-   * 清理当前发布/拉取结果。
+   * 只清理拉取结果和冲突草稿，保留上传 ID 与核对入口。
    * @since Beta v0.14.2
    */
-  function resetResult(): void {
-    publishText.value = "";
-    publication.value = null;
-    conflictDecisions.value = {};
+  function resetPullResult(): void {
     pullStats.value = null;
     pullError.value = "";
     if (resultView.value) setView("operations");
+  }
+
+  /** 切换端点、关闭向导或确认新发布时清空所有结果。 @since Beta v0.14.2 */
+  function resetResult(): void {
+    publishText.value = "";
+    publication.value = null;
+    resetPullResult();
   }
 
   /**
@@ -146,8 +152,15 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
       showSnackbar.error("系统密码暂不可用，请授权访问系统凭据库或手动输入密码。");
       return false;
     }
-    const base = parseBaseAddress(serverAddress.value);
-    if (base === null) return false;
+    // 表单、凭据会话或面板变化时，监听器会同步重置测试状态。手动测试始终发起请求。
+    const elapsed = Date.now() - connectionTestSucceededAt;
+    if (
+      operation === "continue" &&
+      connectionTestState.value === "success" &&
+      elapsed >= 0 &&
+      elapsed < connectionTestLifetimeMs
+    )
+      return true;
     const saved = credentialStatus.value?.saved;
     const baseAddress = serverAddress.value.trim();
     const address =
@@ -163,6 +176,7 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
     try {
       await invokeWithCredentialSession<void>("plugin:record-sync|test_connection", { connection });
       if (isCurrentEndpoint(panelAtStart, endpointAtStart)) {
+        connectionTestSucceededAt = Date.now();
         connectionTestState.value = "success";
         return true;
       }
@@ -195,7 +209,12 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
    */
   async function goToDirectoryStep(): Promise<void> {
     if (!state.canContinue.value) return;
-    if (!(await verifyConnection("continue")) || !state.canContinue.value) return;
+    if (
+      !(await verifyConnection("continue")) ||
+      connectionTestState.value !== "success" ||
+      !state.canContinue.value
+    )
+      return;
     if (!pendingCredentialSave.value) {
       setView("directory");
       const saved = credentialStatus.value?.saved;
@@ -264,7 +283,6 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
   function invalidateDirectoryScan(): void {
     historyPage.value = 1;
     historySummaryCache.value = {};
-    historyMetadataError.value = "";
     directoryScan.value = null;
     confirmedAddress.value = "";
     if (step.value === 3) setView("directory");
@@ -317,7 +335,7 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
 
   /** 从历史快照页返回同步操作页。 @since Beta v0.14.2 */
   function closeHistoryView(): void {
-    if (state.busy.value || !historyView.value) return;
+    if (state.navigationLocked.value || !historyView.value) return;
     setView("operations");
   }
 
@@ -337,38 +355,43 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
   }
 
   /**
-   * 对照扫描结果更新最新拉取和发布状态，按 ID 拉取的历史不随当前快照变化。
+   * 对照当前快照分别更新最新拉取和发布状态，按 ID 拉取的历史不随当前快照变化。
    * @since Beta v0.14.2
-   * @param scan - 本次目录扫描结果
+   * @param current - 目录扫描结果，或拉取、核对得到的当前快照来源
    */
-  function reconcileSnapshotResult(scan: SyncDirectoryScan): void {
+  function reconcileSnapshotResult(
+    current: SyncDirectoryScan | TGApp.App.RecordSync.ImportStats["source"],
+  ): void {
+    const isScan = "canPull" in current;
+    const sha256 = isScan ? current.snapshotSha256 : current.sha256;
     const latestPull = pullSource.value === "latest" ? pullStats.value?.source : undefined;
+    const matches = (source: TGApp.App.RecordSync.ImportStats["source"]): boolean =>
+      (!isScan || current.canPull) &&
+      current.snapshotId === source.snapshotId &&
+      sha256 === source.sha256;
+    if (latestPull && !matches(latestPull)) {
+      resetPullResult();
+      showSnackbar.warn("远程快照已变化或不可用，请重新拉取后再处理冲突。");
+    }
     const published = publication.value;
-    const source = latestPull ?? published;
-    if (!source) return;
-    if (published?.historyOnly) return;
-    const matches =
-      scan.canPull &&
-      scan.snapshotId === source.snapshotId &&
-      scan.snapshotSha256 === source.sha256;
-    if (published && confirmationPending.value) {
-      // 与手动核对一致，缺少独立清单时保留历史 ID 和重试入口。
-      if (matches && scan.historyVerified) {
-        confirmPublication(published);
-      } else {
-        publishText.value = matches
-          ? "当前快照内容一致，未能验证历史清单，请稍后重新核对。"
-          : "未能确认上传结果为最新快照，请保留快照 ID 并稍后重新核对。";
-      }
+    if (!published || published.historyOnly) return;
+    const sameSnapshot = matches(published);
+    // 拉取最新记录不会核对独立清单，单凭来源相同不能确认发布。
+    if (sameSnapshot && !isScan) return;
+    if (sameSnapshot && isScan && current.historyVerified) {
+      if (confirmationPending.value) confirmPublication(published);
       return;
     }
-    if (matches) return;
-    resetResult();
-    if (latestPull) showSnackbar.warn("远程快照已变化或不可用，请重新拉取后再处理冲突。");
+    // 当前快照或独立清单已变化时，保留原上传 ID 供手动核对。
+    if (published.currentConfirmed)
+      publication.value = { ...published, currentConfirmed: false, currentIssue: "unknown" };
+    publishText.value = sameSnapshot
+      ? "当前快照内容一致，未能验证历史清单，请稍后重新核对。"
+      : "未能确认上传结果为最新快照，请保留快照 ID 并稍后重新核对。";
   }
 
   /**
-   * 只读刷新目录和当前快照；历史页同时重读当前页概要，保留手动输入的快照 ID。
+   * 只读刷新目录和当前快照，清空历史概要缓存，保留手动输入的快照 ID。
    * @since Beta v0.14.2
    */
   async function refreshRemoteDirectory(): Promise<void> {
@@ -377,7 +400,6 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
     if (connection === null) return;
     const panelAtStart = panelVersion.value;
     const endpointAtStart = endpointVersion.value;
-    let refreshed = false;
     busyOperation.value = "scan";
     try {
       const result = await invokeWithCredentialSession<SyncDirectoryScan>(
@@ -389,29 +411,24 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
       directoryScan.value = result;
       confirmedAddress.value = connection.address;
       historySummaryCache.value = {};
-      historyMetadataError.value = "";
       const pages = Math.max(1, Math.ceil(result.historyIds.length / state.historyPageSize));
       historyPage.value = Math.min(historyPage.value, pages);
-      refreshed = true;
     } catch (error) {
       if (isCurrentEndpoint(panelAtStart, endpointAtStart))
         showSnackbar.error(describeWebdavFailure(error, "刷新失败，请检查连接后重试。"));
     } finally {
       busyOperation.value = null;
     }
-    if (refreshed && historyView.value && isCurrentEndpoint(panelAtStart, endpointAtStart))
-      await loadHistorySummaries();
   }
 
   /**
-   * 打开历史快照视图并载入第一页概要。
+   * 打开历史快照视图，直接显示目录扫描得到的 ID。
    * @since Beta v0.14.2
    */
-  async function openHistoryView(): Promise<void> {
+  function openHistoryView(): void {
     if (state.busy.value || !canUseConnection.value) return;
     setView("history");
     historyPage.value = 1;
-    await loadHistorySummaries();
   }
 
   /**
@@ -419,7 +436,7 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
    * @since Beta v0.14.2
    * @param page - 目标页码
    */
-  async function changeHistoryPage(page: number): Promise<void> {
+  function changeHistoryPage(page: number): void {
     if (state.busy.value) return;
     const pages = Math.max(
       1,
@@ -427,71 +444,47 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
     );
     if (page < 1 || page > pages) return;
     historyPage.value = page;
-    await loadHistorySummaries();
   }
 
   /**
-   * 按批次载入当前历史页的快照概要。
+   * 按需读取一份历史快照的摘要，查看统计时才下载完整记录。
    * @since Beta v0.14.2
-   * @param countsId - 仅在用户查看指定快照的统计时读取完整记录
+   * @param snapshotId - 当前页的快照 ID
+   * @param includeCounts - 是否读取记录数量
    */
-  async function loadHistorySummaries(countsId?: string): Promise<void> {
+  async function loadHistorySummary(snapshotId: string, includeCounts = false): Promise<void> {
     if (!visible.value || state.busy.value || !historyView.value) return;
-    const snapshotIds = historyPageIds.value.filter((id) => {
-      if (countsId !== undefined) return id === countsId;
-      const cached = historySummaryCache.value[id];
-      return cached === undefined || cached.error !== null;
-    });
-    historyMetadataError.value = "";
-    if (snapshotIds.length === 0) return;
+    if (!historyPageIds.value.includes(snapshotId)) return;
     const connection = getSyncConnection();
     if (connection === null) return;
     const panelAtStart = panelVersion.value;
     const endpointAtStart = endpointVersion.value;
     const pageAtStart = historyPage.value;
+    const isCurrent = (): boolean =>
+      isCurrentEndpoint(panelAtStart, endpointAtStart) &&
+      historyView.value &&
+      historyPage.value === pageAtStart;
+    const fallback = includeCounts ? "无法读取快照统计。" : "无法读取快照摘要。";
     busyOperation.value = "summaries";
-    loadingCountsId.value = countsId ?? null;
+    loadingSummaryId.value = snapshotId;
     try {
-      for (
-        let offset = 0;
-        offset < snapshotIds.length;
-        offset += state.syncHistorySummaryBatchSize
-      ) {
-        const summaries = await invokeWithCredentialSession<
-          Array<TGApp.App.RecordSync.SnapshotSummary>
-        >("plugin:record-sync|snapshot_summaries", {
-          connection,
-          includeCounts: countsId !== undefined,
-          snapshotIds: snapshotIds.slice(offset, offset + state.syncHistorySummaryBatchSize),
-        });
-        if (
-          !isCurrentEndpoint(panelAtStart, endpointAtStart) ||
-          !historyView.value ||
-          historyPage.value !== pageAtStart
-        )
-          return;
-        if (countsId !== undefined && summaries[0]?.error) {
-          showSnackbar.error(describeWebdavFailure(summaries[0].error, "无法读取快照统计。"));
-          return;
-        }
-        historySummaryCache.value = {
-          ...historySummaryCache.value,
-          ...Object.fromEntries(summaries.map((summary) => [summary.snapshotId, summary])),
-        };
+      const [summary] = await invokeWithCredentialSession<
+        Array<TGApp.App.RecordSync.SnapshotSummary>
+      >("plugin:record-sync|snapshot_summaries", {
+        connection,
+        includeCounts,
+        snapshotIds: [snapshotId],
+      });
+      if (!isCurrent()) return;
+      if (summary.error) {
+        showSnackbar.error(describeWebdavFailure(summary.error, fallback));
+        return;
       }
+      historySummaryCache.value = { ...historySummaryCache.value, [snapshotId]: summary };
     } catch (error) {
-      if (isCurrentEndpoint(panelAtStart, endpointAtStart)) {
-        if (countsId !== undefined) {
-          showSnackbar.error(describeWebdavFailure(error, "无法读取快照统计。"));
-        } else {
-          historyMetadataError.value = describeWebdavFailure(
-            error,
-            "无法读取历史快照概要，请重试。",
-          );
-        }
-      }
+      if (isCurrent()) showSnackbar.error(describeWebdavFailure(error, fallback));
     } finally {
-      loadingCountsId.value = null;
+      loadingSummaryId.value = null;
       busyOperation.value = null;
     }
   }
@@ -518,7 +511,7 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
     const panelAtStart = panelVersion.value;
     const endpointAtStart = endpointVersion.value;
     invalidateDirectoryScan();
-    resetResult();
+    resetPullResult();
     historyId.value = "";
     busyOperation.value = "scan";
     try {
@@ -527,6 +520,7 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
         { connection },
       );
       if (!isCurrentEndpoint(panelAtStart, endpointAtStart)) return;
+      reconcileSnapshotResult(result);
       directoryScan.value = result;
       confirmedAddress.value = connection.address;
       tryPersistEndpoint();
@@ -613,6 +607,7 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
         return;
       }
       confirmPublication(published);
+      reconcileSnapshotResult(published);
       if (directoryScan.value !== null) {
         directoryScan.value = {
           ...directoryScan.value,
@@ -697,9 +692,14 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
       }
     } catch (error) {
       if (!isCurrent()) return;
-      resetResult();
       const failure = describeWebdavFailure(error, "采用失败，请检查 WebDAV 配置、网络和数据。");
       const code = webdavErrorCode(error);
+      // 后端仅在进入本机写入阶段前返回这些错误。重试仍须再次确认并校验来源和基线。
+      if (code === "WEBDAV_NETWORK" || code === "WEBDAV_TIMEOUT" || code === "SYNC_BUSY") {
+        showSnackbar.error(`${failure}。已保留选择，请重新确认采用。`, 3000);
+        return;
+      }
+      resetPullResult();
       pullError.value =
         code === "SYNC_CONFLICT_STALE" ||
         code === "SYNC_SNAPSHOT_CHANGED" ||
@@ -727,10 +727,7 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
       return;
     }
     const connection = getSyncConnection();
-    if (!connection) {
-      resetResult();
-      return;
-    }
+    if (!connection) return;
 
     const panelAtStart = panelVersion.value;
     const endpointAtStart = endpointVersion.value;
@@ -753,9 +750,11 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
           confirmLabel: "确定",
         });
         if (!confirmed || !isCurrent()) return;
+        resetResult();
+      } else {
+        resetPullResult();
       }
 
-      resetResult();
       tryPersistEndpoint();
       await TGSqlite.getDB();
       if (!isCurrent()) return;
@@ -815,6 +814,7 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
         );
         if (isCurrent()) {
           pullStats.value = stats;
+          if (source === "latest") reconcileSnapshotResult(stats.source);
           setView("result");
         }
       }
@@ -871,13 +871,14 @@ export function createWebdavSyncActions(state: WebdavSyncState) {
     refreshRemoteDirectory,
     openHistoryView,
     changeHistoryPage,
-    loadHistorySummaries,
+    loadHistorySummary,
     pullHistorySnapshot,
     confirmDirectory,
     checkPublish,
     adoptConflicts,
     copySnapshotId,
     resetResult,
+    resetPullResult,
     sync,
   };
 }

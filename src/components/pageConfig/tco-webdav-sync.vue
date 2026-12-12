@@ -1,7 +1,7 @@
 <template>
   <TopOverlay
     v-model="visible"
-    :closeDisabled="busy"
+    :closeDisabled="navigationLocked"
     contentMaxHeight="none"
     panelHeight="min(480px, calc(100vh - 64px))"
     :outerClose="false"
@@ -37,22 +37,19 @@
         :currentId="directoryScan?.snapshotId ?? null"
         :busy
         :loadingId="busyOperation === 'pull' && pullSource === 'history' ? historyId.trim() : null"
-        :summaries="historySummaries"
-        :metadataLoading="busyOperation === 'summaries'"
-        :metadataError="historyMetadataError"
-        :loadingCountsId
+        :summaries="historySummaryCache"
+        :loadingSummaryId
         :page="historyPage"
         :total="directoryScan?.historyIds.length ?? 0"
         :pageSize="historyPageSize"
         @pull="pullHistorySnapshot"
         @page="changeHistoryPage"
-        @retry="loadHistorySummaries()"
-        @counts="loadHistorySummaries"
+        @summary="loadHistorySummary"
       >
         <template #heading>
           <div class="sync-history-heading">
             <v-btn
-              :disabled="busy"
+              :disabled="navigationLocked"
               aria-label="返回同步"
               title="返回同步"
               class="sync-square-icon"
@@ -65,7 +62,7 @@
             <h3>历史快照</h3>
             <v-btn
               :disabled="busy || !canUseConnection"
-              :loading="busyOperation === 'scan' || busyOperation === 'summaries'"
+              :loading="busyOperation === 'scan'"
               aria-label="刷新历史快照"
               title="刷新历史快照"
               icon="mdi-refresh"
@@ -209,7 +206,9 @@
         >
           查看拉取结果
         </v-btn>
-        <v-btn :disabled="busy" type="button" variant="text" @click="visible = false">关闭</v-btn>
+        <v-btn :disabled="navigationLocked" type="button" variant="text" @click="visible = false">
+          关闭
+        </v-btn>
         <v-btn
           v-if="resultView && conflictView"
           :disabled="busy || waitingForSavedPassword || selectedConflictCount === 0"
@@ -244,6 +243,7 @@ const {
   titleId,
   step,
   busy,
+  navigationLocked,
   historyView,
   resultView,
   historyId,
@@ -251,9 +251,8 @@ const {
   directoryScan,
   busyOperation,
   pullSource,
-  historySummaries,
-  historyMetadataError,
-  loadingCountsId,
+  historySummaryCache,
+  loadingSummaryId,
   historyPage,
   historyPageSize,
   canUseConnection,
@@ -284,7 +283,7 @@ const {
   adoptConflicts,
   pullHistorySnapshot,
   changeHistoryPage,
-  loadHistorySummaries,
+  loadHistorySummary,
   refreshRemoteDirectory,
 } = sync;
 

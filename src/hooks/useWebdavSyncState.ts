@@ -69,9 +69,6 @@ export const syncStepItems: Array<{ id: SyncStep; title: string }> = [
 /** 历史快照页每页显示的数量。 @since Beta v0.14.2 */
 export const syncHistoryPageSize = 10;
 
-/** 历史概要请求的批次大小。 @since Beta v0.14.2 */
-export const syncHistorySummaryBatchSize = 4;
-
 const AddressKey = "teyvatGuideSyncAddress";
 const DirectoryKey = "teyvatGuideSyncDirectory";
 const UsernameKey = "teyvatGuideSyncUsername";
@@ -105,9 +102,8 @@ export function createWebdavSyncState(visible: Ref<boolean>) {
     () => viewState.value === "result" || viewState.value === "conflicts",
   );
   const historyPage = ref<number>(1);
-  const loadingCountsId = ref<string | null>(null);
-  const historyMetadataError = ref<string>("");
-  const historySummaryCache = shallowRef<Record<string, TGApp.App.RecordSync.SnapshotSummary>>({});
+  const loadingSummaryId = ref<string | null>(null);
+  const historySummaryCache = shallowRef<TGApp.App.RecordSync.SnapshotSummaryCache>({});
   const pullSource = ref<"latest" | "history">("latest");
   const connectionTestState = ref<"idle" | "success" | "error">("idle");
   const unsafeHttp = ref<boolean>(false);
@@ -181,18 +177,16 @@ export function createWebdavSyncState(visible: Ref<boolean>) {
     const start = (historyPage.value - 1) * syncHistoryPageSize;
     return directoryScan.value?.historyIds.slice(start, start + syncHistoryPageSize) ?? [];
   });
-  const historySummaries = computed<Array<TGApp.App.RecordSync.SnapshotSummary>>(() =>
-    historyPageIds.value.flatMap((id) => {
-      const summary = historySummaryCache.value[id];
-      return summary === undefined ? [] : [summary];
-    }),
-  );
   const connectionTestIcon = computed<string>(() => {
     if (connectionTestState.value === "success") return "mdi-check-circle-outline";
     if (connectionTestState.value === "error") return "mdi-close-circle-outline";
     return "mdi-connection";
   });
   const busy = computed<boolean>(() => busyOperation.value !== null);
+  // 按需查询不阻止返回或关闭。请求完成前，其他同步操作仍沿用互斥检查。
+  const navigationLocked = computed<boolean>(
+    () => busy.value && busyOperation.value !== "summaries",
+  );
   const connectionTestLabel = computed<string>(() => {
     if (busyOperation.value === "test") return "测试中…";
     if (connectionTestState.value === "success") return "连接成功";
@@ -549,11 +543,9 @@ export function createWebdavSyncState(visible: Ref<boolean>) {
     historyView,
     resultView,
     historyPage,
-    loadingCountsId,
-    historyMetadataError,
+    loadingSummaryId,
     historySummaryCache,
     historyPageIds,
-    historySummaries,
     pullSource,
     connectionTestState,
     connectionTestIcon,
@@ -562,6 +554,7 @@ export function createWebdavSyncState(visible: Ref<boolean>) {
     step,
     busyOperation,
     busy,
+    navigationLocked,
     connectionTestLabel,
     credentialStatus,
     credentialSession,
@@ -618,7 +611,6 @@ export function createWebdavSyncState(visible: Ref<boolean>) {
     selectedConflictCount,
     retainedConflictCount,
     historyPageSize: syncHistoryPageSize,
-    syncHistorySummaryBatchSize,
   };
 }
 

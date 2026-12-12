@@ -64,7 +64,6 @@ function registerWatchers(context: WebdavSyncContext): void {
     unsafeHttp,
     compatibilityMode,
     connectionTestState,
-    pullError,
     pullStats,
     selectedAdoptionTypes,
     conflictDecisions,
@@ -78,6 +77,7 @@ function registerWatchers(context: WebdavSyncContext): void {
     panelVersion,
     credentialStatus,
     resetResult,
+    resetPullResult,
     refreshCredentialStatus,
     closeCredentialSession,
     invalidateDirectoryScan,
@@ -85,13 +85,10 @@ function registerWatchers(context: WebdavSyncContext): void {
 
   watch(
     [
-      serverAddress,
-      username,
-      password,
-      unsafeHttp,
-      compatibilityMode,
-      () => appStore.useProxy,
+      endpointVersion,
+      context.credentialSessionVersion,
       visible,
+      () => (password.value === "" ? credentialStatus.value : null),
     ],
     () => {
       connectionTestState.value = "idle";
@@ -106,7 +103,6 @@ function registerWatchers(context: WebdavSyncContext): void {
       closeCredentialSession();
       endpointVersion.value += 1;
       historyId.value = "";
-      pullError.value = "";
       invalidateDirectoryScan();
       resetResult();
     },
@@ -197,8 +193,7 @@ function registerWatchers(context: WebdavSyncContext): void {
     () => {
       historyVersion.value += 1;
       // 编辑历史 ID 只使拉取结果失效，保留待核对的上传快照。
-      pullStats.value = null;
-      pullError.value = "";
+      resetPullResult();
     },
     { flush: "sync" },
   );
